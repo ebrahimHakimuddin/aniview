@@ -735,6 +735,8 @@ class _SearchScreenState extends State<SearchScreen> {
                 index: i % 3,
                 child: PosterCard(
                   search.items[i],
+                  // TV, "See all": straight into the shows, ready to scroll; the filters are a press up.
+                  autofocus: isTv && _pushed && i == 0,
                   onBack: _remember,
                   onFocused: (media) {
                     if (mounted) _preview.value = media;

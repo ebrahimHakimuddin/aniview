@@ -1034,7 +1034,11 @@ class _HomeFeed extends StatelessWidget {
     if (snap.hasData || snap.hasError) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         final focused = FocusManager.instance.primaryFocus;
-        if (context.mounted && (focused == null || focused is FocusScopeNode)) {
+        // Only while Home is on top: a page just opened over it (See all) also has nothing focused yet, and taking
+        // the focus back from under it left the remote moving around Home, unseen, with that page stuck.
+        if (context.mounted &&
+            !Navigator.of(context).canPop() &&
+            (focused == null || focused is FocusScopeNode)) {
           FocusScope.of(context).nextFocus();
         }
       });
