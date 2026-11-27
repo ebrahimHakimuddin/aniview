@@ -33,7 +33,7 @@ class _Account implements ListProvider {
   @override
   Future<Map<String, List>> lists({bool all = false}) async => {};
   @override
-  Future<int> progressOf(int id) async => 0;
+  Future<Map<String, dynamic>?> entryOf(int id) async => null;
   @override
   Future<void> save(
     int id, {

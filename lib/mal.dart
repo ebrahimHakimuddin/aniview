@@ -233,13 +233,32 @@ class MAL {
     'DROPPED': 'dropped',
   };
 
-  static Future<int> progressOf(int malId) async =>
-      (await _mine(
-        'GET',
-        'anime/$malId',
-        query: {'fields': 'my_list_status'},
-      ))['my_list_status']?['num_episodes_watched'] ??
-      0;
+  static const _fromMal = {
+    'watching': 'CURRENT',
+    'plan_to_watch': 'PLANNING',
+    'completed': 'COMPLETED',
+    'on_hold': 'PAUSED',
+    'dropped': 'DROPPED',
+  };
+
+  /// A MAL list status in the shape of AniList's `mediaListEntry`; null when the show isn't on the list.
+  static Map<String, dynamic>? entry(Map? status) => status == null
+      ? null
+      : {
+          'status': status['is_rewatching'] == true
+              ? 'REPEATING'
+              : _fromMal[status['status']],
+          'progress': status['num_episodes_watched'] ?? 0,
+        };
+
+  /// Your list's entry for a show; null when it isn't on it.
+  static Future<Map<String, dynamic>?> entryOf(int malId) async => entry(
+    (await _mine(
+      'GET',
+      'anime/$malId',
+      query: {'fields': 'my_list_status'},
+    ))['my_list_status'],
+  );
 
   static Future<void> saveEntry(
     int malId, {
@@ -265,13 +284,6 @@ class MAL {
       'PLANNING': [],
       if (all) ...{'COMPLETED': [], 'PAUSED': [], 'DROPPED': []},
     };
-    const back = {
-      'watching': 'CURRENT',
-      'plan_to_watch': 'PLANNING',
-      'completed': 'COMPLETED',
-      'on_hold': 'PAUSED',
-      'dropped': 'DROPPED',
-    };
     for (var offset = 0; ; offset += 1000) {
       final json = await _mine(
         'GET',
@@ -285,16 +297,11 @@ class MAL {
         },
       );
       for (final e in json['data'] as List? ?? const []) {
-        final entry = e['list_status'] as Map;
-        final key = back[entry['status']];
-        final repeating = entry['is_rewatching'] == true;
-        final m = media(e['node'])
-          ..['mediaListEntry'] = {
-            'status': repeating ? 'REPEATING' : key,
-            'progress': entry['num_episodes_watched'] ?? 0,
-          };
+        final mine = entry(e['list_status'])!;
+        final m = media(e['node'])..['mediaListEntry'] = mine;
         // Rewatching sits with watching, as AniList lists it.
-        out[repeating ? 'CURRENT' : key]?.add(m);
+        final status = mine['status'];
+        out[status == 'REPEATING' ? 'CURRENT' : status]?.add(m);
       }
       if (json['paging']?['next'] == null) break;
     }

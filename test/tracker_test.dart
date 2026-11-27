@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:aniview/anilist.dart';
 import 'package:flutter/widgets.dart';
+import 'package:aniview/mal.dart';
 import 'package:aniview/settings.dart';
 import 'package:aniview/tracker.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -50,7 +51,8 @@ class _Account implements ListProvider {
   @override
   Future<Map<String, List>> lists({bool all = false}) async => {};
   @override
-  Future<int> progressOf(int id) async => remote;
+  Future<Map<String, dynamic>?> entryOf(int id) async =>
+      remote == 0 ? null : {'status': 'CURRENT', 'progress': remote};
   @override
   Future<void> save(
     int id, {
@@ -107,6 +109,47 @@ void main() {
       expect(queued().length, 6);
     },
   );
+
+  test(
+    'a show opened from browsing gets its entry from the account\'s list',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final account = _Account('mal', [], remote: 4);
+      final accounts = Tracker.accounts;
+      Tracker.accounts = [account];
+      addTearDown(() => Tracker.accounts = accounts);
+
+      final show = _show(9)..['idMal'] = 90;
+      expect(await Tracker.refreshEntry(show), isTrue);
+      expect(Show(show).listStatus, 'CURRENT');
+      expect(Show(show).progress, 4);
+      expect(await Tracker.refreshEntry(show), isFalse); // nothing new
+
+      // A save made while it was asking is newer than the answer.
+      final asking = Tracker.refreshEntry(show);
+      show['mediaListEntry'] = {'status': 'DROPPED', 'progress': 2};
+      expect(await asking, isFalse);
+      expect(Show(show).listStatus, 'DROPPED');
+
+      // So is one still waiting to be sent.
+      account.down = true;
+      expect(await Tracker.save(show, 6), isFalse);
+      expect(await Tracker.refreshEntry(show), isFalse);
+      expect(Show(show).progress, 6);
+    },
+  );
+
+  test('a MyAnimeList status reads as AniList names it', () {
+    expect(MAL.entry(null), isNull);
+    expect(MAL.entry({'status': 'on_hold', 'num_episodes_watched': 3}), {
+      'status': 'PAUSED',
+      'progress': 3,
+    });
+    expect(
+      MAL.entry({'status': 'completed', 'is_rewatching': true})!['status'],
+      'REPEATING',
+    );
+  });
 
   test(
     'syncs a watched episode only forward, signed in, with sync on',

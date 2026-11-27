@@ -343,6 +343,9 @@ class _DetailsScreenState extends State<DetailsScreen> {
       }
     });
     _loadSites();
+    _held(_ids.then((_) => Tracker.refreshEntry(media))).then((changed) {
+      if (mounted && changed) setState(() {});
+    });
     Filler.of(media).then((kinds) {
       if (mounted && kinds.isNotEmpty) setState(() => filler = kinds);
     });

@@ -615,11 +615,12 @@ class AniList {
     ];
   }
 
-  static Future<int> progressOf(int mediaId) async =>
-      (await query(r'query($id:Int){Media(id:$id){mediaListEntry{progress}}}', {
-        'id': mediaId,
-      }))['Media']['mediaListEntry']?['progress'] ??
-      0;
+  /// The signed-in user's list entry ({status, progress}) for a show; null when it isn't on their list.
+  static Future<Map<String, dynamic>?> entryOf(int mediaId) async =>
+      (await query(
+        r'query($id:Int){Media(id:$id){mediaListEntry{status progress}}}',
+        {'id': mediaId},
+      ))['Media']['mediaListEntry'];
 
   /// Sets a show's list status and progress (adds it to the list if needed); returns the saved entry.
   static Future<Map<String, dynamic>> saveEntry(

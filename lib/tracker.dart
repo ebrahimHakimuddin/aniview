@@ -133,7 +133,9 @@ abstract interface class ListProvider {
   /// Your totals for Me, in the shape of [AniList.stats].
   Future<Map<String, dynamic>?> stats();
   Future<Map<String, List>> lists({bool all = false});
-  Future<int> progressOf(int id);
+
+  /// The show's entry on the list now ({status, progress}, as AniList names them); null when it isn't on it.
+  Future<Map<String, dynamic>?> entryOf(int id);
   Future<void> save(int id, {required String status, required int progress});
   Future<void> remove(int id);
 
@@ -171,7 +173,7 @@ class _AniListProvider implements ListProvider {
   Future<Map<String, List>> lists({bool all = false}) =>
       AniList.lists(all: all);
   @override
-  Future<int> progressOf(int id) => AniList.progressOf(id);
+  Future<Map<String, dynamic>?> entryOf(int id) => AniList.entryOf(id);
   @override
   Future<void> save(int id, {required String status, required int progress}) =>
       AniList.saveEntry(id, status: status, progress: progress);
@@ -208,7 +210,7 @@ class _MalProvider implements ListProvider {
   @override
   Future<Map<String, List>> lists({bool all = false}) => MAL.lists(all: all);
   @override
-  Future<int> progressOf(int id) => MAL.progressOf(id);
+  Future<Map<String, dynamic>?> entryOf(int id) => MAL.entryOf(id);
   @override
   Future<void> save(int id, {required String status, required int progress}) =>
       MAL.saveEntry(id, status: status, progress: progress);
@@ -480,8 +482,9 @@ class Tracker {
     }
     try {
       // Jobs queued before 1.6.1 carry no flag and only ever moved forward.
-      if (job['forwardOnly'] != false && progress <= await p.progressOf(id)) {
-        return true;
+      if (job['forwardOnly'] != false) {
+        final now = (await p.entryOf(id))?['progress'] as int? ?? 0;
+        if (progress <= now) return true;
       }
       await p.save(
         id,
@@ -520,6 +523,42 @@ class Tracker {
       page: pick.nextInt(25) + 1,
     );
     return shows.isEmpty ? null : shows[pick.nextInt(shows.length)];
+  }
+
+  /// Brings the show's entry up to date with the account's list; true when that changed it. Browsing answers come
+  /// from AniList, which knows nothing of a MyAnimeList list, and a show opened from watch history carries the entry
+  /// it was saved with, so its page asks. The account being unreachable leaves the entry as it is.
+  static Future<bool> refreshEntry(Map media) async {
+    final p = account;
+    if (p == null) return false;
+    final before = media['mediaListEntry'] as Map?;
+    final Map<String, dynamic>? now;
+    try {
+      await resolveIds(media);
+      final id = p.idOf(media);
+      if (id == null) return false;
+      // A save still waiting to be sent is newer than the list.
+      if (_pending(
+        await SharedPreferences.getInstance(),
+        p,
+      ).containsKey(_pendingKeyOf(media))) {
+        return false;
+      }
+      now = await p.entryOf(id);
+    } catch (_) {
+      return false;
+    }
+    // Saved, removed or switched account while this asked: that's newer.
+    if (p != account || !identical(media['mediaListEntry'], before)) {
+      return false;
+    }
+    if (before?['status'] == now?['status'] &&
+        before?['progress'] == now?['progress']) {
+      return false;
+    }
+    media['mediaListEntry'] = now;
+    _entryChanged.add(media);
+    return true;
   }
 
   /// Removes the show from the account's list; a failure is reported.
