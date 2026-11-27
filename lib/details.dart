@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/services.dart';
@@ -17,6 +18,7 @@ import 'downloads.dart';
 import 'episode_actions.dart';
 import 'exo.dart' show PlayerBackend;
 import 'history.dart';
+import 'own_files.dart';
 import 'playback.dart';
 import 'pairing.dart';
 import 'party.dart' show PartySession;
@@ -530,10 +532,12 @@ class _DetailsScreenState extends State<DetailsScreen> {
     page = null;
     listing = SiteListing(s, media, onChallenge: uiChallenge(context));
     episodes = _held(listing!.episodes()).then((list) {
-      Downloads.instance.saveSeason(
-        media,
-        list,
-      ); // keeps the offline copy current
+      // Files of it put in the download folder play from there.
+      Downloads.instance
+          .findOwnFiles(media, list)
+          // Keeps the offline copy current.
+          .whenComplete(() => Downloads.instance.saveSeason(media, list))
+          .ignore();
       return list;
     });
   });
@@ -602,6 +606,8 @@ class _DetailsScreenState extends State<DetailsScreen> {
       case EpisodeAction.deleteDownload:
         final download = Downloads.instance.entry(media, episode.number, dub);
         if (download != null) await confirmDeleteDownload(context, download);
+      case EpisodeAction.useFile:
+        await _useFiles(eps.episodes, only: episode);
       case EpisodeAction.discuss:
         await openEpisodeDiscussion(
           context,
@@ -611,6 +617,60 @@ class _DetailsScreenState extends State<DetailsScreen> {
         );
       case EpisodeAction.select:
         _togglePick(episode);
+    }
+  }
+
+  /// Asks for video files the user already has and plays their episodes from them: the one picked for [only], else
+  /// each file for the episode its name numbers.
+  Future<void> _useFiles(List<Episode> season, {Episode? only}) async {
+    final types = [
+      XTypeGroup(
+        label: 'Videos',
+        extensions: isDesktop ? videoExtensions.toList() : null,
+        mimeTypes: const ['video/*'],
+        // Matroska has no type of its own on Apple's systems, so any file there.
+        uniformTypeIdentifiers: const ['public.movie', 'public.data'],
+      ),
+    ];
+    try {
+      final files = only == null
+          ? await openFiles(acceptedTypeGroups: types)
+          : [?await openFile(acceptedTypeGroups: types)];
+      if (files.isEmpty) return;
+      var used = 0;
+      for (final file in files) {
+        final number = only?.number ?? episodeOfFile(file.name);
+        final episode = season.where((e) => e.number == number).firstOrNull;
+        if (episode == null) continue;
+        await Downloads.instance.useFile(
+          media,
+          episode,
+          file.path,
+          name: file.name,
+        );
+        used++;
+      }
+      if (used > 0) await Downloads.instance.saveSeason(media, season);
+      if (!mounted) return;
+      if (used == 0) {
+        showError(
+          context,
+          files.length == 1
+              ? "Couldn't tell which episode ${files.single.name} is. Use the episode's own menu instead."
+              : "Couldn't tell which episodes those files are. Use each episode's own menu instead.",
+        );
+      } else {
+        showSuccess(
+          context,
+          only != null
+              ? 'Episode ${epNumber(only.number)} plays from your file'
+              : used == files.length
+              ? '$used ${used == 1 ? 'episode plays' : 'episodes play'} from your files'
+              : '$used of ${files.length} files matched an episode',
+        );
+      }
+    } catch (e) {
+      if (mounted) showError(context, e);
     }
   }
 
@@ -647,7 +707,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
               if (a == EpisodeAction.deleteDownload)
                 DestructiveTile(
                   icon: Icons.delete_outline_rounded,
-                  title: eps.label(a),
+                  title: eps.labelFor(a, episode),
                   onTap: () => Navigator.pop(context, a),
                 )
               else
@@ -729,6 +789,16 @@ class _DetailsScreenState extends State<DetailsScreen> {
                       'Downloading ${toDownload.length} ${_audioWord}episodes',
                     );
                     done();
+                  },
+                ),
+              if (eps.length == 1 && toDownload.isNotEmpty && !remoteOnly)
+                IconButton(
+                  tooltip: 'Play a file I have',
+                  icon: const Icon(Icons.folder_open_rounded),
+                  onPressed: () {
+                    final episode = eps.single;
+                    done();
+                    _useFiles(season, only: episode);
                   },
                 ),
               if (downloaded.isNotEmpty)
@@ -1040,6 +1110,14 @@ class _DetailsScreenState extends State<DetailsScreen> {
               icon: Icons.download_rounded,
               label: 'Download episodes…',
               onTap: () => _downloadSeason(site, list, _progress),
+              destructive: false,
+            ),
+          // No picking files with a remote.
+          if (hasEpisodes && !remoteOnly)
+            (
+              icon: Icons.folder_open_rounded,
+              label: 'Play files I have…',
+              onTap: () => _useFiles(list),
               destructive: false,
             ),
           if (hasEpisodes && Tracker.signedIn)
@@ -2793,9 +2871,11 @@ class _DownloadButton extends StatelessWidget {
           ),
         ),
         DownloadStatus.done => IconButton(
-          tooltip: 'Downloaded · tap to delete',
+          tooltip: d!.ownFile
+              ? 'Plays from your file · tap to stop'
+              : 'Downloaded · tap to delete',
           icon: Icon(Icons.download_done_rounded, color: scheme.primary),
-          onPressed: () => confirmDeleteDownload(context, d!),
+          onPressed: () => confirmDeleteDownload(context, d),
         ),
         DownloadStatus.failed => IconButton(
           tooltip: d!.error ?? 'Download failed',
@@ -2914,22 +2994,40 @@ Future<bool> confirmDeleteDownloads(
   String? show,
 }) async {
   final one = downloads.length == 1;
-  final freed = formatBytes(downloads.fold(0, (n, d) => n + d.bytes));
+  // The user's own files aren't deleted, only no longer played here.
+  final kept = downloads.where((d) => d.file != null).length;
+  final freed = formatBytes(
+    downloads.fold(0, (n, d) => d.file == null ? n + d.bytes : n),
+  );
+  final onlyKept = kept == downloads.length;
   final ok = await confirmDestructive(
     context,
-    title: one
+    title: onlyKept
+        ? one
+              ? 'Stop using your file for Episode ${epNumber(downloads.single.number)}?'
+              : 'Stop using $kept of your files?'
+        : one
         ? 'Delete Episode ${epNumber(downloads.single.number)}?'
         : 'Delete ${downloads.length} downloads?',
     message:
-        '${show == null ? '' : '$show · '}$freed will be freed on this device.',
-    action: 'Delete',
+        '${show == null ? '' : '$show · '}'
+        '${onlyKept ? 'Nothing is deleted.' : '$freed will be freed on this device.'
+                  '${kept == 0 ? '' : ' Your own files stay where they are.'}'}',
+    action: onlyKept ? 'Stop using' : 'Delete',
   );
   if (!ok) return false;
   for (final d in downloads) {
     await Downloads.instance.remove(d);
   }
   if (context.mounted) {
-    showSuccess(context, one ? 'Download deleted' : 'Downloads deleted');
+    showSuccess(
+      context,
+      onlyKept
+          ? 'No longer playing from your ${one ? 'file' : 'files'}'
+          : one
+          ? 'Download deleted'
+          : 'Downloads deleted',
+    );
   }
   return true;
 }
@@ -2942,7 +3040,9 @@ Future<void> playDownload(
 ) {
   final playable = [
     for (final d in group)
-      if (d.status == DownloadStatus.done && d.dub == download.dub) d,
+      if (d.status == DownloadStatus.done &&
+          (d.dub == download.dub || d.ownFile || download.ownFile))
+        d,
   ]..sort((a, b) => a.number.compareTo(b.number));
   return _openPlayer(
     context,

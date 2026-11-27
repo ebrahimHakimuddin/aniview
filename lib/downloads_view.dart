@@ -62,6 +62,7 @@ class DownloadsView {
     DownloadStatus.queued => 'Waiting to download',
     DownloadStatus.downloading =>
       '${(d.progress * 100).round()}% · ${formatBytes(d.bytes)}',
+    DownloadStatus.done when d.ownFile => '${formatBytes(d.bytes)} · Your file',
     DownloadStatus.done =>
       // Jellyfin keeps the file with all its audio.
       '${formatBytes(d.bytes)} · ${d.source == 'Jellyfin' ? '' : '${d.dub ? 'Dub' : 'Sub'} · '}${d.source}',

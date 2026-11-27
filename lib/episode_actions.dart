@@ -2,6 +2,7 @@ import 'anilist.dart';
 import 'downloads.dart';
 import 'jellyfin.dart';
 import 'sources.dart';
+import 'tv.dart' show remoteOnly;
 
 /// Something a show page offers for one of its episodes (see [ShowEpisodes.actionsFor]).
 enum EpisodeAction {
@@ -11,6 +12,9 @@ enum EpisodeAction {
   download,
   retryDownload,
   deleteDownload,
+
+  /// Play it from a video file the user already has.
+  useFile,
   discuss,
   select,
 }
@@ -76,10 +80,20 @@ class ShowEpisodes {
       if (site != null && download?.status == DownloadStatus.failed)
         EpisodeAction.retryDownload,
       if (download?.status == DownloadStatus.done) EpisodeAction.deleteDownload,
+      // No picking files with a remote.
+      if (!remoteOnly && DownloadQueue.needsDownload(download))
+        EpisodeAction.useFile,
       if (Show(media).onAniList) EpisodeAction.discuss,
       EpisodeAction.select,
     ];
   }
+
+  /// What [action] is called for [e]: an episode played from the user's own file isn't a download to delete.
+  String labelFor(EpisodeAction action, Episode e) =>
+      action == EpisodeAction.deleteDownload &&
+          _downloads.entry(media, e.number, dub)?.ownFile == true
+      ? 'Stop using your file'
+      : label(action);
 
   String label(EpisodeAction action) => switch (action) {
     EpisodeAction.play => 'Play',
@@ -90,6 +104,7 @@ class ShowEpisodes {
       site is Jellyfin ? 'Download' : 'Download ${dub ? 'dub' : 'sub'}',
     EpisodeAction.retryDownload => 'Retry download',
     EpisodeAction.deleteDownload => 'Delete download',
+    EpisodeAction.useFile => 'Play a file I have…',
     EpisodeAction.discuss => 'Discussion',
     EpisodeAction.select => 'Select',
   };

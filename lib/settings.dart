@@ -550,6 +550,12 @@ class Settings {
         return id;
       })();
 
+  /// The user's own videos in the download folder they said not to play (see [Downloads.findOwnFiles]).
+  static List<String> get ignoredFiles =>
+      _prefs.getStringList('ignored_files') ?? const [];
+  static set ignoredFiles(List<String> v) =>
+      _prefs.setStringList('ignored_files', v);
+
   /// Keys of the phones paired as this TV's remote (base64).
   static List<String> get remoteKeys =>
       _prefs.getStringList('remote_keys') ?? const [];

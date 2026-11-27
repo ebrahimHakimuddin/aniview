@@ -346,6 +346,12 @@ extension _DeskDetails on _DetailsScreenState {
               Icons.download_rounded,
               () => _downloadSeason(site, list, _progress),
             ),
+          if (has)
+            (
+              'Play files I have…',
+              Icons.folder_open_rounded,
+              () => _useFiles(list),
+            ),
           if (has && Tracker.signedIn)
             (
               'Mark season watched',
@@ -526,7 +532,7 @@ extension _DeskDetails on _DetailsScreenState {
         position: menuAt(context, at),
         items: [
           for (final a in eps.actionsFor(episode, watched: watched))
-            PopupMenuItem(value: a, child: Text(eps.label(a))),
+            PopupMenuItem(value: a, child: Text(eps.labelFor(a, episode))),
         ],
       );
       if (choice != null && mounted) {

@@ -13,6 +13,7 @@ import 'package:path/path.dart' as p;
 import 'anilist.dart';
 import 'hls_proxy.dart';
 import 'metadata.dart';
+import 'own_files.dart';
 import 'settings.dart';
 import 'site_listing.dart';
 import 'sources.dart';
@@ -30,6 +31,9 @@ DownloadExport downloadExport(bool enabled, String folder) => !enabled
     : DownloadExport.gallery;
 
 enum DownloadStatus { queued, downloading, done, failed }
+
+/// The [Download.source] of an episode that's a video file the user already had, not one downloaded here.
+const ownFiles = 'Your files';
 
 class Download {
   Download({
@@ -49,6 +53,7 @@ class Download {
     this.storageUri,
     this.storagePath,
     this.video,
+    this.file,
     this.galleryUri,
   });
 
@@ -77,6 +82,13 @@ class Download {
 
   /// The episode's MP4 inside its folder; null while it's still (or, made before MP4s, only) an HLS playlist.
   String? video;
+
+  /// The user's own video, played from where it is and never deleted: its path, relative when it's inside the
+  /// download folder. Null for a download, and for a file copied in.
+  String? file;
+
+  /// A file the user already had. Its audio isn't known, so it plays whether sub or dub is chosen.
+  bool get ownFile => source == ownFiles;
 
   /// The copy saved to the gallery, deleted with the download.
   String? galleryUri;
@@ -111,6 +123,7 @@ class Download {
     'storageUri': storageUri,
     'storagePath': storagePath,
     'video': video,
+    'file': file,
     'galleryUri': galleryUri,
     'subtitles': [
       for (final s in subtitles) {'label': s.label, 'file': s.url},
@@ -142,6 +155,7 @@ class Download {
     storageUri: json['storageUri'],
     storagePath: json['storagePath'],
     video: json['video'],
+    file: json['file'],
     galleryUri: json['galleryUri'],
     subtitles: [
       for (final s in json['subtitles'] as List? ?? const [])
@@ -313,7 +327,9 @@ class _IndexedDownloads extends ListBase<Download> {
 
   /// The first download of this episode and audio, as a scan in list order finds it.
   Download? entry(Object? mediaId, num number, bool dub) => (_byEpisode ??= {
-    for (final d in _list.reversed) (d.media['id'], d.number, d.dub): d,
+    for (final d in _list.reversed)
+      for (final audio in d.ownFile ? const [false, true] : [d.dub])
+        (d.media['id'], d.number, audio): d,
   })[(mediaId, number, dub)];
 
   @override
@@ -446,7 +462,16 @@ class Downloads extends ChangeNotifier {
     // All at once: one by one, a big library's checks hold the first frame back (load runs before runApp).
     await Future.wait([
       for (final d in saved)
-        if (d.status == DownloadStatus.done && d.storageUri == null)
+        if (d.file != null)
+          // Back when its drive is, or the file is put back.
+          File(_ownPath(d)).exists().then((found) {
+            d
+              ..status = found ? DownloadStatus.done : DownloadStatus.failed
+              ..error = found
+                  ? null
+                  : 'The file has moved, or its drive is disconnected';
+          })
+        else if (d.status == DownloadStatus.done && d.storageUri == null)
           File(p.join(_dir(d).path, d.video ?? 'index.m3u8'))
               .exists()
               .then((found) {
@@ -564,7 +589,12 @@ class Downloads extends ChangeNotifier {
   Directory _dir(Download d) =>
       Directory(p.joinAll([_root.path, ...p.posix.split(d.relativeFolder)]));
 
-  int get totalBytes => items.fold(0, (sum, d) => sum + d.bytes);
+  /// Where the user's own file [d] plays is.
+  String _ownPath(Download d) => p.join(_root.path, d.file);
+
+  /// What the downloads take up; the user's own files were there anyway.
+  int get totalBytes =>
+      items.fold(0, (sum, d) => d.file == null ? sum + d.bytes : sum);
 
   /// A finished download of this episode; any audio when [dub] is null.
   Download? find(Map media, num number, {bool? dub}) => items
@@ -573,7 +603,7 @@ class Downloads extends ChangeNotifier {
             d.media['id'] == media['id'] &&
             d.number == number &&
             d.status == DownloadStatus.done &&
-            (dub == null || d.dub == dub),
+            (dub == null || d.dub == dub || d.ownFile),
       )
       .firstOrNull;
 
@@ -603,12 +633,16 @@ class Downloads extends ChangeNotifier {
   }
 
   VideoStream streamFor(Download d) {
-    final DownloadLocation where = d.storageUri == null
+    final DownloadLocation where = d.file != null
+        ? LocalFolder(p.dirname(_ownPath(d)))
+        : d.storageUri == null
         ? LocalFolder(_dir(d).path)
         : DocumentFolder(d.storageUri!, d.relativeFolder);
     return VideoStream(
-      'Downloaded',
-      where.urlOf(d.video ?? 'index.m3u8'),
+      d.ownFile ? 'Your file' : 'Downloaded',
+      where.urlOf(
+        d.file == null ? d.video ?? 'index.m3u8' : p.basename(d.file!),
+      ),
       const {},
       subtitles: [
         for (final s in d.subtitles) Subtitle(s.label, where.urlOf(s.url)),
@@ -637,9 +671,158 @@ class Downloads extends ChangeNotifier {
   /// through [enqueue] instead, with the site it has open now.
   void retry(Download d) {
     _requireStorage();
+    if (d.ownFile) {
+      // Nothing to fetch: look for the file again.
+      _markMissing([d]).then((_) => _notify(save: true));
+      return;
+    }
     _queue.retry(d);
     _notify(save: true);
     _pump();
+  }
+
+  /// Whether files are played from where they are. A phone's picker hands over a copy, and a sandboxed Mac app loses
+  /// the file when it closes, so there they're brought into the download folder.
+  static bool get _filesStay => Platform.isLinux || Platform.isWindows;
+
+  /// Plays [episode] from [path], a video the user already has, from now on. A finished download of it stays.
+  /// [name] is the file's own, where the picker's copy is called something else.
+  Future<void> useFile(
+    Map media,
+    Episode episode,
+    String path, {
+    String? name,
+  }) async {
+    _requireStorage();
+    final size = await File(path).length();
+    for (final old in [...items]) {
+      if (old.media['id'] == media['id'] &&
+          old.number == episode.number &&
+          (old.ownFile || DownloadQueue.needsDownload(old))) {
+        await remove(old);
+      }
+    }
+    final d = Download(
+      media: media,
+      source: ownFiles,
+      number: episode.number,
+      dub: false,
+      ref: '',
+      title: episode.title,
+      thumbnail: episode.thumbnail,
+      status: DownloadStatus.done,
+      progress: 1,
+      bytes: size,
+    );
+    final inside = p.isWithin(_root.absolute.path, p.absolute(path));
+    if (inside || _filesStay) {
+      d.file = inside
+          ? p.relative(p.absolute(path), from: _root.absolute.path)
+          : p.absolute(path);
+      Settings.ignoredFiles = [
+        for (final f in Settings.ignoredFiles)
+          if (f != d.file) f,
+      ];
+      d.subtitles = await _subtitlesBeside(path);
+    } else {
+      d.storagePath = newDownloadFolder(d, items);
+      final dir = await _dir(d).create(recursive: true);
+      d.video = '${d.name}${p.extension(name ?? path)}';
+      final to = p.join(dir.path, d.video);
+      await File(path).copy(to);
+      // A phone's picker made a copy of its own; a Mac's gives the original, which stays.
+      if (Platform.isAndroid || Platform.isIOS) File(path).delete().ignore();
+    }
+    items.add(d);
+    _notify(save: true);
+  }
+
+  /// Subtitle files beside the video at [path], named after it ("Show - 05.mkv", "Show - 05.en.ass").
+  Future<List<Subtitle>> _subtitlesBeside(String path) async {
+    final stem = p.basenameWithoutExtension(path);
+    try {
+      return [
+        await for (final f in File(path).parent.list())
+          if (f is File && p.basename(f.path).startsWith('$stem.'))
+            if (subtitleExts.contains(
+              p.extension(f.path).replaceFirst('.', '').toLowerCase(),
+            ))
+              Subtitle(
+                languageName(
+                      p
+                          .basenameWithoutExtension(f.path)
+                          .substring(stem.length)
+                          .replaceFirst('.', ''),
+                    ) ??
+                    'Subtitles',
+                p.basename(f.path),
+              ),
+      ];
+    } on FileSystemException {
+      return const [];
+    }
+  }
+
+  /// Finds the videos the user put in the download folder that are episodes of [media], and plays them from there.
+  /// Returns how many were new.
+  // ponytail: looked for when a show's page opens, by name; watch the folder if people expect it at once
+  Future<int> findOwnFiles(Map media, List<Episode> episodes) async {
+    if (!isDesktop || storageError != null || _moving) return 0;
+    var found = 0;
+    for (final path in await _strayVideos()) {
+      final number = ownEpisode(
+        p.relative(path, from: _root.absolute.path),
+        media,
+      );
+      final episode = episodes.where((e) => e.number == number).firstOrNull;
+      if (episode == null) continue;
+      final old = _queue.entry(media, episode.number, false);
+      if (!DownloadQueue.needsDownload(old)) continue;
+      await useFile(media, episode, path);
+      found++;
+    }
+    return found;
+  }
+
+  /// The videos in the download folder that no download here put there.
+  Future<List<String>> _strayVideos() async {
+    final ours = {
+      for (final d in items)
+        if (d.file != null) _ownPath(d) else _dir(d).path,
+      for (final file in Settings.ignoredFiles) p.join(_root.path, file),
+    };
+    final out = <String>[];
+    Future<void> look(Directory dir) async {
+      await for (final entity in dir.list(followLinks: false)) {
+        if (ours.contains(entity.path)) continue;
+        if (entity is Directory) {
+          // An unfinished or forgotten download of ours: segments, not a video.
+          if (await File(p.join(entity.path, 'origin')).exists()) continue;
+          await look(entity);
+        } else if (isVideoName(entity.path)) {
+          out.add(entity.path);
+        }
+      }
+    }
+
+    try {
+      await look(_root);
+    } on FileSystemException {
+      return const [];
+    }
+    return out..sort();
+  }
+
+  static Future<bool> _holdsVideo(Directory dir) async {
+    if (await File(p.join(dir.path, 'origin')).exists()) return false;
+    await for (final entity in dir.list(followLinks: false)) {
+      if (entity is Directory
+          ? await _holdsVideo(entity)
+          : isVideoName(entity.path)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   File _seasonFile(Map media) =>
@@ -678,7 +861,10 @@ class Downloads extends ChangeNotifier {
     await activeDone;
     await _deleteGalleryCopy(d);
     try {
-      if (d.storageUri case final tree?) {
+      if (d.file != null) {
+        // The user's own: only forgotten here, and not picked up again by [findOwnFiles].
+        Settings.ignoredFiles = {...Settings.ignoredFiles, d.file!}.toList();
+      } else if (d.storageUri case final tree?) {
         await AndroidApp.deleteDownloadFolder(tree, d.relativeFolder);
       } else {
         await _dir(d).delete(recursive: true);
@@ -712,8 +898,15 @@ class Downloads extends ChangeNotifier {
         } catch (_) {}
       }
     }
+    for (final d in removed) {
+      if (d.file != null || d.storageUri != null) continue;
+      await _dir(d).delete(recursive: true).then((_) {}, onError: (_) {});
+    }
+    // What's left over goes too, but never a folder the user put videos of their own in.
     for (final entity in await _root.list().toList()) {
-      if (entity is Directory) await entity.delete(recursive: true);
+      if (entity is Directory && !await _holdsVideo(entity)) {
+        await entity.delete(recursive: true);
+      }
     }
     await _saveAfterDelete();
   }
