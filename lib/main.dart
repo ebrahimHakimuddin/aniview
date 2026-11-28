@@ -81,6 +81,10 @@ class _AppState extends State<App> with WidgetsBindingObserver {
     super.dispose();
   }
 
+  /// A fold opened or closed: what may turn depends on how big the screen is.
+  @override
+  void didChangeMetrics() => windowChanged();
+
   /// The phone switched between light and dark: re-theme when following it.
   @override
   void didChangePlatformBrightness() {

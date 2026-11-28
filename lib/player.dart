@@ -277,10 +277,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         if (mounted) setState(() => session.skipped = _filler);
       });
     }
-    SystemChrome.setPreferredOrientations([
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
-    ]);
+    holdSideways();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     PlayerScreen.showing = true;
     onRemoteSeek = (to) =>

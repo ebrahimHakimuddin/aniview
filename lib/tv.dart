@@ -29,7 +29,7 @@ Future<void> detectTv({String layout = 'auto'}) async {
   applyLayout(layout);
 }
 
-/// Picks the layout; phone orientation remains portrait outside playback.
+/// Picks the layout, and the orientations it allows outside playback.
 void applyLayout(String layout) {
   isTv = switch (layout) {
     'tv' => !Platform.isIOS,
@@ -45,12 +45,43 @@ void applyLayout(String layout) {
   restoreOrientation();
 }
 
-/// The orientations the app allows outside the player.
-void restoreOrientation() => SystemChrome.setPreferredOrientations(
-  !deviceIsTv && (Platform.isAndroid || Platform.isIOS)
-      ? const [DeviceOrientation.portraitUp]
-      : const [],
-);
+/// Whether the player has the screen, held sideways.
+bool _sideways = false;
+
+/// Whether the screen was a phone's when the orientations were last set.
+bool? _small;
+
+bool get _smallScreen {
+  final view = ui.PlatformDispatcher.instance.implicitView;
+  return view == null ||
+      view.physicalSize.shortestSide / view.devicePixelRatio < 600;
+}
+
+/// The orientations the app allows outside the player: a phone stays upright, while a tablet or an unfolded phone
+/// turns any way. Called again when the window changes, as a fold opens or closes.
+void restoreOrientation() {
+  _sideways = false;
+  _small = _smallScreen;
+  SystemChrome.setPreferredOrientations(
+    _small! && !deviceIsTv && (Platform.isAndroid || Platform.isIOS)
+        ? const [DeviceOrientation.portraitUp]
+        : const [],
+  );
+}
+
+/// The player's: either way up, sideways.
+void holdSideways() {
+  _sideways = true;
+  SystemChrome.setPreferredOrientations(const [
+    DeviceOrientation.landscapeLeft,
+    DeviceOrientation.landscapeRight,
+  ]);
+}
+
+/// The window changed size: a fold opened or closed.
+void windowChanged() {
+  if (!_sideways && _small != _smallScreen) restoreOrientation();
+}
 
 const _tv = MethodChannel('aniview/tv');
 

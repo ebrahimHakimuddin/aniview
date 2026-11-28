@@ -365,14 +365,15 @@ class _HomeScreenState extends State<HomeScreen>
       final unseen = (snap.data ?? const <Map>[])
           .where((e) => (e['airingAt'] as int) > Settings.releaseSeenAt)
           .length;
-      return Badge(
-        isLabelVisible: unseen > 0,
-        label: Text('$unseen'),
-        child: IconButton(
-          tooltip: 'Recent episode releases',
-          onPressed: _showReleases,
-          iconSize: 28,
-          icon: const Icon(Icons.notifications_none_rounded),
+      return IconButton(
+        tooltip: 'Recent episode releases',
+        onPressed: _showReleases,
+        iconSize: 28,
+        // On the bell itself, not the corner of its 48dp button.
+        icon: Badge(
+          isLabelVisible: unseen > 0,
+          label: Text('$unseen'),
+          child: const Icon(Icons.notifications_none_rounded),
         ),
       );
     },
@@ -530,10 +531,14 @@ class _HomeScreenState extends State<HomeScreen>
       onPopInvokedWithResult: (didPop, _) => didPop ? null : _select(0),
       child: LayoutBuilder(
         builder: (context, box) {
-          if (box.maxWidth >= 600) {
-            return Scaffold(
-              body: Row(
-                children: [
+          final wide = box.maxWidth >= 600;
+          // One tree for both, so opening or closing a fold moves the navigation and keeps the pages as they are.
+          return Scaffold(
+            // Pages scroll on behind the navigation pill.
+            extendBody: true,
+            body: Row(
+              children: [
+                if (wide)
                   SafeArea(
                     right: false,
                     child: NavigationRail(
@@ -552,20 +557,23 @@ class _HomeScreenState extends State<HomeScreen>
                       ],
                     ),
                   ),
-                  Expanded(child: _stack),
-                ],
-              ),
-            );
-          }
-          return Scaffold(
-            // Pages scroll on behind the navigation pill.
-            extendBody: true,
-            body: _stack,
-            bottomNavigationBar: FloatingNav(
-              destinations: [for (final p in _pages) p.destination],
-              selected: tab,
-              onSelect: _select,
+                Expanded(
+                  key: const ValueKey('pages'),
+                  child: MediaQuery.removePadding(
+                    context: context,
+                    removeLeft: wide, // the rail is already clear of it
+                    child: _stack,
+                  ),
+                ),
+              ],
             ),
+            bottomNavigationBar: wide
+                ? null
+                : FloatingNav(
+                    destinations: [for (final p in _pages) p.destination],
+                    selected: tab,
+                    onSelect: _select,
+                  ),
           );
         },
       ),
@@ -958,6 +966,7 @@ class _HomeFeed extends StatelessWidget {
         !(snap.hasError && _downloaded.isNotEmpty);
     final page = context;
     return Scaffold(
+      floatingActionButtonLocation: const EndFloat(),
       floatingActionButton: FutureBuilder(
         future: feed.history,
         builder: (context, snap) {
@@ -1521,17 +1530,7 @@ class _FeaturedPage extends StatelessWidget {
                   child: child,
                 );
               },
-              // Starting under the pinned header, whose solid band would hide the top of the art (often a face).
-              child: Padding(
-                padding: EdgeInsets.only(
-                  top: MediaQuery.paddingOf(context).top + kToolbarHeight,
-                ),
-                child: Artwork(
-                  Show(media).cover,
-                  color: Show(media).color,
-                  alignment: Alignment.topCenter,
-                ),
-              ),
+              child: KeyArt(media),
             ),
           ),
           DecoratedBox(decoration: keyArtFade),

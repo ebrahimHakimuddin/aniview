@@ -1363,7 +1363,14 @@ class _DetailsScreenState extends State<DetailsScreen> {
             top: false,
             child: Padding(
               padding: EdgeInsets.fromLTRB(side, 28, side, 12),
-              child: picked.active ? _pickedActions() : _playAction(),
+              // A button, not a bar across an unfolded phone or a tablet.
+              child: Center(
+                heightFactor: 1,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 560),
+                  child: picked.active ? _pickedActions() : _playAction(),
+                ),
+              ),
             ),
           ),
         ),
@@ -1381,17 +1388,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
                 background: Stack(
                   fit: StackFit.expand,
                   children: [
-                    // Starting under the pinned header, whose band would hide the top of the art (often a face).
-                    Padding(
-                      padding: EdgeInsets.only(
-                        top: MediaQuery.paddingOf(context).top + kToolbarHeight,
-                      ),
-                      child: Artwork(
-                        show.cover,
-                        color: show.color,
-                        alignment: const Alignment(0, -.4),
-                      ),
-                    ),
+                    KeyArt(media, alignment: const Alignment(0, -.4)),
                     DecoratedBox(decoration: keyArtFade),
                     // The back and ⋮ buttons stay readable over any art.
                     const HeaderScrim(),
@@ -1458,7 +1455,14 @@ class _DetailsScreenState extends State<DetailsScreen> {
                   ],
                   if (description.isNotEmpty) ...[
                     const SizedBox(height: 16),
-                    _about(description),
+                    // Lines stay short enough to read where the page is wide.
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 720),
+                        child: _about(description),
+                      ),
+                    ),
                   ],
                 ],
               ),

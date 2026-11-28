@@ -210,7 +210,14 @@ ThemeData buildTheme() {
     ),
     navigationRailTheme: NavigationRailThemeData(
       backgroundColor: scheme.surface,
-      indicatorColor: scheme.primaryContainer,
+      // The phone's navigation pill, stood on end: the accent on a tint of itself.
+      indicatorColor: scheme.primary.withValues(alpha: .16),
+      selectedIconTheme: IconThemeData(color: scheme.primary),
+      unselectedIconTheme: IconThemeData(color: scheme.onSurfaceVariant),
+      selectedLabelTextStyle: text.labelMedium?.copyWith(color: scheme.primary),
+      unselectedLabelTextStyle: text.labelMedium?.copyWith(
+        color: scheme.onSurfaceVariant,
+      ),
       labelType: NavigationRailLabelType.all,
     ),
     // Marquee chips: an outline ring, tinted with the accent while selected.
@@ -542,6 +549,40 @@ class HeaderScrim extends StatelessWidget {
   }
 }
 
+/// A show's key art across the top of a phone's page: its portrait cover, or its banner where the space is much wider
+/// than tall (an unfolded or turned phone, a tablet), which a cover would fill with a blown-up strip of itself.
+class KeyArt extends StatelessWidget {
+  const KeyArt(this.media, {super.key, this.alignment = Alignment.topCenter});
+
+  final Map media;
+
+  /// Which part of the cover stays in view.
+  final Alignment alignment;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    // Starting under the pinned header, whose solid band would hide the top of the art (often a face).
+    padding: EdgeInsets.only(
+      top: MediaQuery.paddingOf(context).top + kToolbarHeight,
+    ),
+    child: LayoutBuilder(
+      builder: (context, box) {
+        final show = Show(media);
+        final wide =
+            show.hasBanner &&
+            box.maxWidth >= 600 &&
+            box.maxWidth > box.maxHeight * 1.4;
+        return Artwork(
+          wide ? show.backdrop : show.cover,
+          color: show.color,
+          alignment: wide ? Alignment.center : alignment,
+          full: wide,
+        );
+      },
+    ),
+  );
+}
+
 /// Marquee's key art: full-bleed, darkened a little under the status bar and fading into the page at its foot.
 BoxDecoration get keyArtFade {
   final colors = scheme;
@@ -823,6 +864,9 @@ class FloatingNav extends StatelessWidget {
   @override
   Widget build(BuildContext context) => SafeArea(
     top: false,
+    // What takes room at a side (a camera, a foldable's clock) is up by the top, not down here.
+    left: false,
+    right: false,
     child: Padding(
       // The same 16dp from the sides and the bottom (the TV rail floats 16dp in too).
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
@@ -1025,6 +1069,19 @@ class ClearOfNav extends StatelessWidget {
     padding: EdgeInsets.only(bottom: lift),
     child: child,
   );
+}
+
+/// A page's floating button, as far from the right edge as the navigation pill. [FloatingActionButtonLocation.endFloat]
+/// also keeps out of the whole height of whatever takes room at that side, which is only up by the top (a foldable's
+/// clock), so the button hung over the middle of the page.
+class EndFloat extends FloatingActionButtonLocation {
+  const EndFloat();
+
+  @override
+  Offset getOffset(ScaffoldPrelayoutGeometry geometry) =>
+      FloatingActionButtonLocation.endFloat
+          .getOffset(geometry)
+          .translate(geometry.minInsets.right, 0);
 }
 
 /// Every dialog: a solid panel like the sheets and the navigation, 24dp corners. Give
