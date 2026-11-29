@@ -98,16 +98,24 @@ class HlsProxy {
   }
 
   /// Local URL that, once played, redirects to the address [resolve] works out (a torrent's, which takes a while to
-  /// find): only the stream the player opens is resolved. A failure is tried afresh on the next request.
+  /// find): only the stream the player opens is resolved. A failure is tried afresh on the next request, and so is
+  /// an address over an hour old: debrid services' links run out, as while an episode sat paused.
   static Future<String> deferred(
     Future<String> Function() resolve,
     String ext,
   ) async {
     final port = (await _server).port;
     Future<String>? once;
-    _deferred.add(
-      () => once ??= resolve()..then((_) {}, onError: (_) => once = null),
-    );
+    final age = Stopwatch();
+    _deferred.add(() {
+      if (age.elapsed > const Duration(hours: 1)) once = null;
+      if (once == null) {
+        age
+          ..reset()
+          ..start();
+      }
+      return once ??= resolve()..then((_) {}, onError: (_) => once = null);
+    });
     return 'http://127.0.0.1:$port/$_token/later/${_deferred.length - 1}/stream.$ext';
   }
 

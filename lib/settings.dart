@@ -211,6 +211,18 @@ const pictureFits = {
   BoxFit.fill: 'Stretch',
 };
 
+/// The debrid services torrents play through, in the order they're tried (see `Debrid` in torrent.dart).
+enum DebridService {
+  torbox('TorBox', 'torbox_key'),
+  realDebrid('Real-Debrid', 'real_debrid_key'),
+  premiumize('Premiumize', 'premiumize_key'),
+  allDebrid('AllDebrid', 'alldebrid_key'),
+  debridLink('Debrid-Link', 'debrid_link_key');
+
+  const DebridService(this.label, this.setting);
+  final String label, setting;
+}
+
 /// User preferences; read synchronously after [load] runs at startup.
 class Settings {
   static late SharedPreferences _prefs;
@@ -473,13 +485,12 @@ class Settings {
       (_loaded ? _prefs.getBool('torrents') : null) ?? false;
   static set torrents(bool v) => _prefs.setBool('torrents', v);
 
-  /// Debrid API keys; a torrent plays through the first one that has it cached, else peer to peer. Empty is unset.
-  static String get torboxKey =>
-      (_loaded ? _prefs.getString('torbox_key') : null) ?? '';
-  static set torboxKey(String v) => _prefs.setString('torbox_key', v);
-  static String get realDebridKey =>
-      (_loaded ? _prefs.getString('real_debrid_key') : null) ?? '';
-  static set realDebridKey(String v) => _prefs.setString('real_debrid_key', v);
+  /// The API key saved for a debrid service; empty is unset. A torrent plays through the first one that has it
+  /// cached, else peer to peer.
+  static String debridKey(DebridService service) =>
+      (_loaded ? _prefs.getString(service.setting) : null) ?? '';
+  static void setDebridKey(DebridService service, String v) =>
+      _prefs.setString(service.setting, v);
 
   /// The release group whose torrent last played for each show (keyed by its AniList id), which torrent.dart ranks
   /// first for its other episodes. The most recent 200 shows.

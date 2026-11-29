@@ -24,7 +24,7 @@ void main() {
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
     await Settings.load();
-    RealDebrid.wait = Duration.zero;
+    debridWait = Duration.zero;
   });
 
   test('release and file names say which episodes they hold', () {
@@ -109,7 +109,7 @@ void main() {
   test(
     'streams offer the releases holding the episode, resolved only when played',
     () async {
-      Settings.realDebridKey = 'key';
+      Settings.setDebridKey(DebridService.realDebrid, 'key');
       final added = <String>[];
       httpClient = MockClient((request) async {
         final path = request.url.path;
@@ -196,7 +196,7 @@ void main() {
   test(
     'with TorBox alone, only the releases it has cached are offered',
     () async {
-      Settings.torboxKey = 'key';
+      Settings.setDebridKey(DebridService.torbox, 'key');
       httpClient = MockClient((request) async {
         if (request.url.path.endsWith('checkcached')) {
           expect(request.url.queryParameters['hash'], 'aaa,bbb');
@@ -261,7 +261,7 @@ void main() {
   test(
     'a torrent Real-Debrid hasn\'t cached is removed, and isn\'t played',
     () async {
-      Settings.realDebridKey = 'key';
+      Settings.setDebridKey(DebridService.realDebrid, 'key');
       final asked = <String>[];
       httpClient = MockClient((request) async {
         asked.add('${request.method} ${request.url.path.split('/1.0/').last}');
@@ -290,6 +290,148 @@ void main() {
       expect(asked.last, 'DELETE torrents/delete/T');
     },
   );
+
+  test('Premiumize says what it has and plays it', () async {
+    httpClient = MockClient((request) async {
+      expect(request.headers['Authorization'], 'Bearer key');
+      return http.Response(
+        jsonEncode(
+          request.url.path.endsWith('cache/check')
+              ? {
+                  'status': 'success',
+                  'response': [
+                    for (final item in Uri(
+                      query: request.body,
+                    ).queryParametersAll['items[]']!)
+                      item.endsWith('bbb'),
+                  ],
+                }
+              : request.body.contains('bbb')
+              ? {
+                  'status': 'success',
+                  'content': [
+                    {'path': 'Show/Show - 01.mkv', 'link': 'https://pm/1'},
+                    {'path': 'Show/Show - 02.mkv', 'link': 'https://pm/2'},
+                  ],
+                }
+              : {'status': 'error', 'message': 'Not cached here'},
+        ),
+        200,
+      );
+    });
+    final premiumize = Premiumize('key');
+    expect(await premiumize.cached(['aaa', 'bbb']), {'bbb'});
+    expect(
+      await premiumize.link(
+        const Release('[G] Show (01-02)', 'bbb'),
+        (name) => episodesIn(name).from == 2,
+      ),
+      'https://pm/2',
+    );
+    await expectLater(
+      premiumize.link(const Release('[G] Show - 01', 'aaa'), (_) => true),
+      throwsStateError,
+    );
+  });
+
+  test(
+    'AllDebrid unlocks a file in a folder, and keeps nothing it has to fetch',
+    () async {
+      var ready = true;
+      final asked = <String>[];
+      httpClient = MockClient((request) async {
+        final path = request.url.path.split('/v4/').last;
+        asked.add(path);
+        return http.Response(
+          jsonEncode({
+            'status': 'success',
+            'data': switch (path) {
+              'magnet/upload' => {
+                'magnets': [
+                  {'id': 7, 'ready': ready},
+                ],
+              },
+              'magnet/files' => {
+                'magnets': [
+                  {
+                    'id': '7',
+                    'files': [
+                      {
+                        'n': 'Show',
+                        'e': [
+                          {'n': 'Show - 01.mkv', 's': 1, 'l': 'https://ad/f/1'},
+                          {'n': 'Show - 02.mkv', 's': 1, 'l': 'https://ad/f/2'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              'link/unlock' => {'link': '${request.bodyFields['link']}/open'},
+              _ => {'message': 'deleted'},
+            },
+          }),
+          200,
+        );
+      });
+      Future<String> play() => AllDebrid('key').link(
+        const Release('[G] Show (01-02)', 'abc'),
+        (name) => episodesIn(name).from == 2,
+      );
+      expect(await play(), 'https://ad/f/2/open');
+      ready = false;
+      await expectLater(play(), throwsStateError);
+      expect(asked.last, 'magnet/delete');
+    },
+  );
+
+  test('Debrid-Link plays what it has, through a busy moment', () async {
+    var percent = 100, busy = 1;
+    final asked = <String>[];
+    httpClient = MockClient((request) async {
+      asked.add('${request.method} ${request.url.path.split('/v2/').last}');
+      if (busy-- > 0) return http.Response('', 503);
+      return http.Response(
+        jsonEncode({
+          'success': true,
+          'value': {
+            'id': 'T',
+            'downloadPercent': percent,
+            'files': [
+              {'name': 'Show - 01.mkv', 'downloadUrl': 'https://dl/1'},
+            ],
+          },
+        }),
+        200,
+      );
+    });
+    Future<String> play() =>
+        DebridLink('key')
+            .link(const Release('[G] Show - 01', 'abc'), (_) => true);
+    expect(await play(), 'https://dl/1');
+    expect(asked, ['POST seedbox/add', 'POST seedbox/add']);
+    percent = 0;
+    await expectLater(play(), throwsStateError);
+    expect(asked.last, 'DELETE seedbox/T/remove');
+  });
+
+  test('a service that can\'t say what it has hides nothing', () async {
+    Settings.setDebridKey(DebridService.torbox, 'key');
+    httpClient = MockClient((_) async => http.Response('', 500));
+    final streams =
+        await TorrentSource(
+          net: FakeNet({
+            'q=Show': rss([('[A] Show - 01 (1080p)', 'aaa', 900)]),
+          }),
+        ).streams(
+          {
+            'title': {'romaji': 'Show'},
+          },
+          const Episode(1, ref: 1),
+          dub: false,
+        );
+    expect(streams, hasLength(1));
+  });
 
   test('Real-Debrid plays a cached torrent', () async {
     httpClient = MockClient((request) async {
@@ -541,8 +683,10 @@ void main() {
         ]),
       });
       httpClient = MockClient((_) async => http.Response('{}', 404));
-      Settings.realDebridKey =
-          'key'; // no TorBox: nothing is held back as uncached
+      Settings.setDebridKey(
+        DebridService.realDebrid,
+        'key',
+      ); // no TorBox: nothing is held back as uncached
       final streams = await TorrentSource(net: net).streams(
         {
           'id': 3,
