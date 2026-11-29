@@ -73,6 +73,12 @@ extension type const Show(Map raw) {
     return episodes ?? (next == null ? null : next - 1);
   }
 
+  /// The newest episode out, for one still airing too (where [aired] may be the full count); null when unknown.
+  int? get newestOut => switch (raw['nextAiringEpisode']?['episode']) {
+    final int next => next - 1,
+    _ => raw['status'] == 'FINISHED' ? episodes : null,
+  };
+
   /// Whether it's on the user's AniList list, and their entry's status and episodes watched there.
   bool get inList => raw['mediaListEntry'] != null;
   String? get listStatus => raw['mediaListEntry']?['status'];
@@ -245,7 +251,12 @@ class AniList {
       if (res.statusCode == 401 || message.contains('Invalid token')) {
         await logout();
       }
-      throw Exception(message);
+      // A refused post says only "validation"; which field, and why, is beside it.
+      throw Exception(switch (errors.first['validation']) {
+        final Map fields when fields.isNotEmpty =>
+          fields.values.expand((v) => v is List ? v : [v]).join(' '),
+        _ => message,
+      });
     }
     return body['data'] as Map<String, dynamic>;
   }
@@ -370,24 +381,54 @@ class AniList {
 
   /// The show's episode discussions (AniList's Release Discussion category), newest first; kept for the session.
   // ponytail: the newest 150, so a long runner's oldest episodes find none; page further if that matters
-  static Future<List> releaseThreads(int mediaId) =>
-      _releaseThreads[mediaId] ??=
-          () async {
-            final all = [];
-            for (var page = 1; page <= 3; page++) {
-              final data = (await query(
-                r'query($id:Int,$page:Int){Page(page:$page,perPage:50){pageInfo{hasNextPage} '
-                r'threads(mediaCategoryId:$id,categoryId:5,sort:[CREATED_AT_DESC]){id title replyCount repliedAt}}}',
-                {'id': mediaId, 'page': page},
-              ))['Page'];
-              all.addAll(data['threads']);
-              if (data['pageInfo']['hasNextPage'] != true) break;
-            }
-            return all;
-          }().catchError((Object e) {
-            _releaseThreads.remove(mediaId); // try again next time
-            throw e;
-          });
+  /// Asked again when [fresh].
+  static Future<List> releaseThreads(int mediaId, {bool fresh = false}) {
+    if (fresh) _releaseThreads.remove(mediaId);
+    return _releaseThreads[mediaId] ??=
+        () async {
+          final all = [];
+          for (var page = 1; page <= 3; page++) {
+            final data = (await query(
+              r'query($id:Int,$page:Int){Page(page:$page,perPage:50){pageInfo{hasNextPage} '
+              r'threads(mediaCategoryId:$id,categoryId:5,sort:[CREATED_AT_DESC]){id title replyCount repliedAt}}}',
+              {'id': mediaId, 'page': page},
+            ))['Page'];
+            all.addAll(data['threads']);
+            if (data['pageInfo']['hasNextPage'] != true) break;
+          }
+          return all;
+        }().catchError((Object e) {
+          _releaseThreads.remove(mediaId); // try again next time
+          throw e;
+        });
+  }
+
+  /// What [threadId] opens with: {body, createdAt, user}.
+  static Future<Map> threadOpening(int threadId) async => (await query(
+    r'query($id:Int){Thread(id:$id){body createdAt user{name avatar{medium}}}}',
+    {'id': threadId},
+  ))['Thread'];
+
+  /// Starts an anime episode's discussion named [title], opening with [text], where AniList keeps them (Anime and
+  /// Release Discussion); returns the new thread.
+  static Future<Map> startDiscussion(
+    int mediaId,
+    String title,
+    String text,
+  ) async {
+    final data = await query(
+      r'mutation($title:String,$text:String,$media:[Int]){'
+      r'SaveThread(title:$title,body:$text,categories:[1,5],mediaCategories:$media){'
+      r'id title body createdAt replyCount repliedAt user{name avatar{medium}}}}',
+      {
+        'title': title,
+        'text': text,
+        'media': [mediaId],
+      },
+    );
+    _releaseThreads.remove(mediaId); // it's on the list now
+    return data['SaveThread'];
+  }
 
   static const _comment =
       'id comment likeCount isLiked createdAt user{name avatar{medium}} childComments';

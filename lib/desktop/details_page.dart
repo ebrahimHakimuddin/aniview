@@ -247,7 +247,11 @@ extension _DeskDetails on _DetailsScreenState {
                             Row(
                               mainAxisSize: MainAxisSize.min,
                               spacing: 12,
-                              children: [_deskListButton(), _deskMore()],
+                              children: [
+                                _deskListButton(),
+                                if (show.onAniList) _anilistButton(),
+                                _deskMore(),
+                              ],
                             ),
                           ],
                         ),

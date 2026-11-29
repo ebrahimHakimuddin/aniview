@@ -1088,6 +1088,13 @@ class _DetailsScreenState extends State<DetailsScreen> {
     );
   }
 
+  /// The show's page on AniList: its staff, characters, tags, reviews.
+  Widget _anilistButton() => IconButton(
+    tooltip: 'Open on AniList',
+    icon: const Icon(Icons.open_in_new_rounded),
+    onPressed: () => openLink(context, anilistPage(media)),
+  );
+
   /// Play on the paired TV, download episodes, mark the season watched. (Fixing the site's match sits by the site
   /// picker.)
   Widget _moreMenu() => ValueListenableBuilder(
@@ -1382,7 +1389,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
               pinned: true,
               stretch: true,
               expandedHeight: height * .5,
-              actions: [_moreMenu()],
+              actions: [if (show.onAniList) _anilistButton(), _moreMenu()],
               flexibleSpace: FlexibleSpaceBar(
                 stretchModes: const [StretchMode.zoomBackground],
                 background: Stack(
