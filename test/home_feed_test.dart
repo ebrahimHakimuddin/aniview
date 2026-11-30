@@ -323,6 +323,41 @@ void main() {
       );
     });
 
+    test('behind holds only airing shows with episodes left to see', () {
+      Map show(
+        int id, {
+        String status = 'RELEASING',
+        int? next,
+        int progress = 0,
+      }) => {
+        'id': id,
+        'idMal': id + 100,
+        'status': status,
+        'episodes': 12,
+        'nextAiringEpisode': next == null ? null : {'episode': next},
+        'mediaListEntry': {'status': 'CURRENT', 'progress': progress},
+      };
+      final behind = show(1, next: 8, progress: 4);
+      final caughtUp = show(2, next: 8, progress: 7);
+      final old = show(3, status: 'FINISHED', progress: 2);
+      // MyAnimeList doesn't say what airs next.
+      final fromMal = show(4, progress: 4)..['id'] = 'mal:104';
+      final current = [behind, caughtUp, old, fromMal];
+      expect(needsReleased(current, season), isTrue);
+      expect(needsReleased([behind, old], season), isFalse);
+      final rows = behindOn(current, [
+        {
+          'episode': 6,
+          'media': {'id': 4, 'idMal': 104},
+        },
+      ], season: season);
+      expect(rows, [
+        (media: behind, episodes: 3),
+        (media: fromMal, episodes: 2),
+      ]);
+      expect(behindLabel(rows.first), 'EP 5 · 3 behind');
+    });
+
     test('the first shown row, past the carousel, takes focus', () {
       expect(
         firstRow([

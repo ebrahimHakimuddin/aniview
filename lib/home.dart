@@ -1165,6 +1165,32 @@ class _HomeFeed extends StatelessWidget {
                 );
         },
       ),
+      HomeSection.behind when Tracker.signedIn => FutureBuilder(
+        future: feed.lists,
+        builder: (context, snap) {
+          final current = snap.data?['CURRENT'] ?? const [];
+          final season = AniList.currentSeason;
+          return FutureBuilder(
+            future: needsReleased(current, season) ? feed.released : null,
+            builder: (context, released) {
+              final behind = behindOn(
+                current,
+                released.data ?? const [],
+                season: season,
+              );
+              return behind.isEmpty
+                  ? const SizedBox.shrink()
+                  : MediaRow(
+                      section.label,
+                      [for (final b in behind) b.media],
+                      autofocus: first,
+                      onBack: onReload,
+                      subtitles: [for (final b in behind) behindLabel(b)],
+                    );
+            },
+          );
+        },
+      ),
       HomeSection.watching when !Tracker.signedIn => _SignInCard(
         onTap: onSignIn,
         autofocus: first,

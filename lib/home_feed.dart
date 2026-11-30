@@ -317,6 +317,36 @@ bool airingNow(Map media, (String, int) season) =>
   );
 }
 
+/// The watching-list shows airing now with episodes out that the user hasn't seen, each with how many. AniList's
+/// entries say what airs next; MyAnimeList's don't, so [released] (the newest episode out of each, see
+/// [HomeFeed.released]) says it for those.
+List<({Map media, int episodes})> behindOn(
+  List current,
+  List<Map> released, {
+  required (String, int) season,
+}) => [
+  for (final m in current.cast<Map>())
+    if (airingNow(m, season))
+      if ((Show(m).newestOut ??
+                  released
+                          .where((r) => Show(m).sameAs(r['media'] as Map))
+                          .firstOrNull?['episode']
+                      as int? ??
+                  0) -
+              Show(m).progress
+          case final left when left > 0)
+        (media: m, episodes: left),
+];
+
+/// Whether [released] is needed to tell what's behind on [current] (see [behindOn]).
+bool needsReleased(List current, (String, int) season) => current.any(
+  (m) => airingNow(m as Map, season) && Show(m).newestOut == null,
+);
+
+/// What a show's card says in the "behind" row.
+String behindLabel(({Map media, int episodes}) show) =>
+    'EP ${Show(show.media).progress + 1} · ${show.episodes} behind';
+
 /// The first home row that's shown, which takes focus on TV (the carousel isn't a row there).
 HomeSection? firstRow(List<(HomeSection, bool)> sections) =>
     sections.where((s) => s.$2 && s.$1 != HomeSection.featured).firstOrNull?.$1;

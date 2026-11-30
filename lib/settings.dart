@@ -154,6 +154,10 @@ enum HomeSection {
     'Continue watching · This season',
     "Shows you're watching that are airing",
   ),
+  behind(
+    'Behind this season',
+    "Airing shows you're watching with episodes you haven't seen yet",
+  ),
   watching('Continue watching', 'The rest of your watching list'),
   planning('Plan to watch', 'Your planning list'),
   recent('Recently watched', 'Where you stopped, on this device'),
