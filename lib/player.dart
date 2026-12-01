@@ -30,7 +30,7 @@ import 'stream_address.dart';
 import 'tracker.dart';
 import 'tv.dart';
 import 'ui.dart';
-import 'desktop.dart' show setPlayerTitle;
+import 'desktop.dart' show setFullscreen, setPlayerTitle;
 import 'platform.dart';
 import 'playback.dart';
 import 'upscale.dart';
@@ -491,9 +491,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _hint('$next×', icon: Icons.speed_rounded);
   }
 
-  void _toggleFullscreen() => windowManager.isFullScreen().then(
-    (full) => windowManager.setFullScreen(!full),
-  );
+  void _toggleFullscreen() =>
+      windowManager.isFullScreen().then((full) => setFullscreen(!full));
 
   /// The play button: plays or pauses and keeps the controls up. A click on the video only shows or hides them.
   void _click() {
@@ -587,7 +586,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // Esc leaves fullscreen first; out of it, Esc is just Back.
       windowManager.isFullScreen().then((full) {
         if (full) {
-          windowManager.setFullScreen(false);
+          setFullscreen(false);
         } else if (mounted) {
           Navigator.maybePop(context);
         }
@@ -647,7 +646,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
     if (isDesktop) {
       setPlayerTitle(null);
-      windowManager.setFullScreen(false).ignore();
+      setFullscreen(false).ignore();
       if (_onTop) windowManager.setAlwaysOnTop(false).ignore();
     }
     restoreOrientation();

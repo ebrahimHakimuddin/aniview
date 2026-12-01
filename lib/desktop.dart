@@ -182,6 +182,29 @@ Future<void> setupWindow() async {
   windowManager.addListener(_WindowMemory());
 }
 
+/// Whether the window is Windows' to manage; replaced in tests.
+@visibleForTesting
+bool onWindows = Platform.isWindows;
+
+bool _titleBarHidden = false;
+
+/// Covers the whole screen with the window, or puts it back.
+///
+/// window_manager leaves a maximized window's title bar on when it goes fullscreen on Windows, and AniView opens
+/// maximized: the bar is taken off here first, and put back after.
+Future<void> setFullscreen(bool full) async {
+  if (await windowManager.isFullScreen() == full) return;
+  if (full && onWindows && await windowManager.isMaximized()) {
+    _titleBarHidden = true;
+    await windowManager.setTitleBarStyle(TitleBarStyle.hidden);
+  }
+  await windowManager.setFullScreen(full);
+  if (!full && _titleBarHidden) {
+    _titleBarHidden = false;
+    await windowManager.setTitleBarStyle(TitleBarStyle.normal);
+  }
+}
+
 /// Keeps the window's size and place for next launch, once it has stopped moving.
 class _WindowMemory with WindowListener {
   Timer? _save;
