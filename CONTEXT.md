@@ -17,7 +17,7 @@ It also decides a show's **main action** (`nextUp`): resume the saved spot, else
 **Show episodes** (`lib/episode_actions.dart`, `ShowEpisodes`): a show's episodes as its page has them open from one
 site (or offline): which of them **play** (offline, only downloaded ones), where playing one starts and the site it's
 remembered under (its own download's, offline), and the **episode actions** each offers (play, mark watched, download
-or retry from the site open now, delete, discussion, select). Every layout of the details page asks here and only picks
+or retry from the site open now, delete, play a file the user has, discussion, select). Every layout of the details page asks here and only picks
 which actions it shows.
 
 **Playback session** (`lib/playback.dart`, `PlaybackSession`): the player's decisions about the episode playing,
@@ -54,6 +54,18 @@ single letter, browses by filters alone, drops answers to replaced searches, and
 
 **Offline playback**: a download plays instead of streaming only in the chosen audio while the site can be reached,
 and in either audio when it can't (`Downloads.toPlay`).
+
+**Own file** (`Downloads.useFile`, `lib/own_files.dart`): an episode played from a video the user already had, kept among
+the downloads but never fetched nor deleted (its **source** is "Your files"). Linux and Windows play it from where it is;
+phones and the sandboxed Mac app copy it in. On desktop, opening a show's page also finds its episodes among files put in
+the download folder, by name (`findOwnFiles`). Its audio isn't known, so it plays as either.
+
+**Torrents** (`lib/torrent.dart`, `TorrentSource`): releases found on Nyaa and SeaDex, played through the first **debrid
+service** (`Debrid`, one per `DebridService` key saved in Settings) that has them **cached**, else peer to peer on desktop
+(`PeerEngine`, rqbit). TorBox and Premiumize say up front what they have cached; the others only once one is tried.
+
+**Picture in picture** (`lib/pip.dart`, `Pip`): the open player in a small window over everything, off until switched on.
+Android's is the system's (`PictureInPicture.kt`); desktop shrinks the app's own window. The video is never rebuilt for it.
 
 **TV link** (`lib/pairing.dart`, `TvLink`): the TV's always-on Wi-Fi endpoint while the app runs on a TV. Phones
 find it by broadcast, **pair** with it only while a pairing screen is open on the TV (both show a code the user
