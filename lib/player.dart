@@ -32,6 +32,7 @@ import 'tv.dart';
 import 'ui.dart';
 import 'desktop.dart' show setFullscreen, setPlayerTitle;
 import 'platform.dart';
+import 'pip.dart';
 import 'playback.dart';
 import 'upscale.dart';
 import 'upscaler.dart';
@@ -284,6 +285,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
         player.seek(PlaybackSession.clamp(to, player.state.duration));
     _lifecycle;
     player.playingOn.addListener(_movedOffMpv);
+    Pip.shown.addListener(_pipChanged);
+    Pip.onToggle = player.playOrPause;
+    // Closing the small window isn't a press: a guest's doesn't pause the room.
+    Pip.onClosed = () {
+      _saveHistory();
+      player.applyPause().ignore();
+    };
     player.setQuality(Settings.streamQuality).ignore();
     ScreenBrightness().application.then((v) => brightness = v).ignore();
     Analytics.screen('/player', title: 'Player');
@@ -293,9 +301,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
       player.stream.playing.listen((_) {
         _refresh();
         _publish();
+        _updatePip();
       }),
       player.stream.buffering.listen((_) => _refresh()),
-      player.stream.tracks.listen((_) => _refresh()),
+      player.stream.tracks.listen((_) {
+        _refresh();
+        _updatePip(); // the picture's shape is known by now
+      }),
       // A stream that never loads would otherwise spin on "Loading video…" forever, and Media3 stops on an
       // error mid-episode, leaving the picture frozen.
       player.stream.error.listen((e) {
@@ -491,8 +503,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _hint('$next×', icon: Icons.speed_rounded);
   }
 
-  void _toggleFullscreen() =>
-      windowManager.isFullScreen().then((full) => setFullscreen(!full));
+  void _toggleFullscreen() => Pip.shown.value
+      ? Pip.leave()
+      : windowManager.isFullScreen().then((full) => setFullscreen(!full));
 
   /// The play button: plays or pauses and keeps the controls up. A click on the video only shows or hides them.
   void _click() {
@@ -528,7 +541,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         );
 
   /// Desktop keyboard: space or K plays/pauses, left/right seek, up/down and the wheel change the volume, M mutes, [ and ]
-  /// change the speed, N plays the next episode, T keeps the window on top, F or F11 toggles fullscreen and Esc leaves it.
+  /// change the speed, N plays the next episode, T keeps the window on top, P shrinks it, F or F11 toggles fullscreen and Esc leaves it.
   bool _onDesktopKey(KeyEvent event) {
     if (event is KeyUpEvent || !mounted) return false;
     // Ctrl, Cmd and Alt combinations are the app's shortcuts (Alt+Left goes back, Cmd+[ too), not M or [ for the player.
@@ -576,6 +589,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
           icon: Icons.picture_in_picture_alt_rounded,
         );
       }
+    } else if (key == LogicalKeyboardKey.keyP && Pip.on) {
+      if (event is! KeyDownEvent) return true;
+      Pip.shown.value ? Pip.leave() : _enterPip();
     } else if (key == LogicalKeyboardKey.keyN && hasNext) {
       if (event is KeyDownEvent) _load(session.nextIndex);
     } else if (key == LogicalKeyboardKey.keyF ||
@@ -583,6 +599,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (event is KeyDownEvent) _toggleFullscreen();
     } else if (key == LogicalKeyboardKey.escape) {
       if (event is! KeyDownEvent) return false;
+      if (Pip.shown.value) {
+        Pip.leave();
+        return true;
+      }
       // Esc leaves fullscreen first; out of it, Esc is just Back.
       windowManager.isFullScreen().then((full) {
         if (full) {
@@ -633,6 +653,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _hintTimer?.cancel();
     _timelineTimer?.cancel();
     _seekHover.dispose();
+    Pip.shown.removeListener(_pipChanged);
+    Pip.onToggle = Pip.onClosed = null;
+    Pip.update(wanted: false);
+    Pip.leave().ignore();
     _hintNote.dispose();
     _volume.dispose();
     _seekTarget.dispose();
@@ -1207,28 +1231,38 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// refreshes every second.
   Widget? _video;
   BoxFit? _videoFit;
-  double? _videoSubtitleBottom;
+  double? _videoSubtitleBottom, _videoSubtitleScale;
 
   Widget get _videoView {
     final setting = Settings.subtitleAppearance.bottom;
     // Over the controls while they show: roughly their bottom bar's height (TV, desktop, phone).
-    final bottom = controls && !locked
+    final small = Pip.shown.value;
+    final bottom = small
+        ? 8.0
+        : controls && !locked
         ? setting.clamp(
             isTv ? 190.0 : (isDesktop ? _deskBarHeight : 120.0),
             double.infinity,
           )
         : setting;
-    if (_video == null || _videoFit != fit || _videoSubtitleBottom != bottom) {
+    final height = MediaQuery.sizeOf(context).height;
+    // In the small window the subtitles shrink with the picture.
+    final scale = small
+        ? (height / (isDesktop ? 600 : 360)).clamp(.3, 1.0)
+        : null;
+    if (_video == null ||
+        _videoFit != fit ||
+        _videoSubtitleBottom != bottom ||
+        _videoSubtitleScale != scale) {
       _videoFit = fit;
       _videoSubtitleBottom = bottom;
+      _videoSubtitleScale = scale;
       _video = ExoVideo(
         player,
         fit: fit,
         subtitleBottom: bottom,
         subtitleStyle: Settings.subtitleAppearance.style(
-          scale: isDesktop
-              ? (MediaQuery.sizeOf(context).height / 720).clamp(.8, 2.2)
-              : 1,
+          scale: scale ?? (isDesktop ? (height / 720).clamp(.8, 2.2) : 1),
         ),
       );
     }
@@ -1344,7 +1378,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         body: _pointer(
           Stack(
             fit: StackFit.expand,
-            children: [
+            children: _inWindow([
               _videoView,
               IgnorePointer(
                 child: AnimatedOpacity(
@@ -1591,12 +1625,56 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   ),
                 ),
               if (error != null) _errorView(),
-            ],
+            ]),
           ),
         ),
       ),
     );
   }
+
+  /// What's over the video, or in the small window only the video and what that has of its own. The video stays first
+  /// either way, so it plays on.
+  List<Widget> _inWindow(List<Widget> all) =>
+      !Pip.shown.value ? all : [all.first, if (isDesktop) _deskPipOverlay()];
+
+  void _pipChanged() {
+    if (!mounted) return;
+    // A menu or the episodes left open would fill the window.
+    if (Pip.shown.value) {
+      _scaffold.currentState?.closeEndDrawer();
+      final here = ModalRoute.of(context);
+      if (here != null) Navigator.of(context).popUntil((r) => r == here);
+    }
+    setState(() {});
+    if (Pip.shown.value) return;
+    _showControls();
+    // Android brings its bars back with the full app.
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+  }
+
+  void _updatePip() => Pip.update(
+    wanted: Pip.on,
+    playing: player.state.playing,
+    picture: player.state.size,
+  );
+
+  Future<void> _enterPip() async {
+    try {
+      if (await Pip.enter(player.state.size) || !mounted) return;
+      showError(
+        context,
+        "Picture in picture is off for AniView in your phone's settings",
+      );
+    } catch (e) {
+      if (mounted) showError(context, e);
+    }
+  }
+
+  Widget _pipButton() => IconButton(
+    tooltip: 'Picture in picture${isDesktop ? '  (P)' : ''}',
+    icon: const Icon(Icons.picture_in_picture_alt_rounded),
+    onPressed: current == null ? null : _enterPip,
+  );
 
   /// Offers the next episode during the outro or the last 20 seconds; cancelling also stops auto-play.
   Widget? _upNext(Duration position) {
@@ -2228,6 +2306,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
               Expanded(child: _titles(tv: false)),
               _partyButton(),
               if (_inParty) _chatButton(),
+              if (Pip.on) _pipButton(),
               ..._menus(),
             ],
           ),

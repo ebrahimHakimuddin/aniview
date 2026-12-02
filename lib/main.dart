@@ -8,6 +8,7 @@ import 'package:media_kit/media_kit.dart';
 import 'desktop.dart';
 import 'downloads.dart';
 import 'pairing.dart';
+import 'pip.dart';
 import 'party_ui.dart' show listenForPartyLinks;
 import 'platform.dart';
 import 'home.dart';
@@ -46,6 +47,7 @@ Future<void> main() async {
     loadSystemAccent(),
     openPosterCache(),
     AndroidApp.buttonNavigation().then((v) => buttonNavigation = v),
+    Pip.load(),
     // Nothing above reads the layout while loading, so its platform call needn't wait its turn.
     detectTv(layout: Settings.layout),
   ]);

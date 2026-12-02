@@ -100,6 +100,7 @@ extension _DeskPlayer on _PlayerScreenState {
                         icon: const Icon(Icons.open_in_new_rounded),
                         onPressed: current == null ? null : _openExternal,
                       ),
+                    if (Pip.on) _pipButton(),
                     IconButton(
                       tooltip: 'Fullscreen  (F)',
                       icon: const Icon(Icons.fullscreen_rounded),
@@ -113,6 +114,56 @@ extension _DeskPlayer on _PlayerScreenState {
         ),
       ),
     ],
+  );
+
+  /// Over the shrunk window: dragging moves it, and the pointer brings up play, the way back, and the way out.
+  Widget _deskPipOverlay() => GestureDetector(
+    behavior: HitTestBehavior.opaque,
+    onPanStart: (_) => windowManager.startDragging(),
+    onDoubleTap: Pip.leave,
+    child: AnimatedOpacity(
+      opacity: controls ? 1 : 0,
+      duration: motionMs(context, 150),
+      child: ColoredBox(
+        color: const Color(0x66000000),
+        child: Stack(
+          children: [
+            Center(
+              child: IconButton(
+                tooltip: player.state.playing ? 'Pause' : 'Play',
+                iconSize: 40,
+                icon: Icon(
+                  player.state.playing
+                      ? Icons.pause_rounded
+                      : Icons.play_arrow_rounded,
+                ),
+                onPressed: _click,
+              ),
+            ),
+            Align(
+              alignment: Alignment.topLeft,
+              child: IconButton(
+                tooltip: 'Back to the full window  (P)',
+                icon: const Icon(Icons.open_in_full_rounded, size: 20),
+                onPressed: Pip.leave,
+              ),
+            ),
+            Align(
+              alignment: Alignment.topRight,
+              child: IconButton(
+                tooltip: 'Close',
+                icon: const Icon(Icons.close_rounded, size: 20),
+                onPressed: () async {
+                  // First the window: leaving a party asks, which needs the room.
+                  await Pip.leave();
+                  if (mounted) Navigator.maybePop(context);
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
   );
 
   /// [bar] keeps the controls up while the pointer rests on it.

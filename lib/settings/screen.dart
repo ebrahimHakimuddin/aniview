@@ -884,6 +884,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
         value: Settings.externalPlayer,
         onChanged: (v) => setState(() => Settings.externalPlayer = v),
       ),
+    if (Pip.available && !isTv)
+      SwitchListTile(
+        title: const Text('Picture in picture'),
+        subtitle: Text(
+          isDesktop
+              ? 'A button in the player (or P) shrinks it to a small window above the others'
+              : 'Playing goes on in a small window when you leave the app, or tap its button in the player',
+        ),
+        value: Settings.pip,
+        onChanged: (v) => setState(() => Settings.pip = v),
+      ),
     if (!isTv && !isDesktop)
       SwitchListTile(
         title: const Text('Swipe gestures'),

@@ -136,7 +136,7 @@ extension _PlayerChat on _PlayerScreenState {
   Widget _besideChat(Widget video) => Row(
     children: [
       Expanded(child: video),
-      if (_chatShown)
+      if (_chatShown && !Pip.shown.value)
         PartyChatPanel(
           session: _partySession!,
           onClose: _toggleChat,

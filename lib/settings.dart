@@ -30,6 +30,7 @@ import 'notifications.dart';
 import 'sources.dart';
 import 'torrent.dart';
 import 'pairing.dart';
+import 'pip.dart';
 import 'party_transport.dart' show NostrTransport;
 import 'party.dart' show partyNameLength;
 import 'party_ui.dart' show partyRelays, relayProblem;
@@ -315,6 +316,10 @@ class Settings {
   /// Swipe to seek, and to change brightness (left) or volume (right).
   static bool get swipeGestures => _prefs.getBool('swipe_gestures') ?? false;
   static set swipeGestures(bool v) => _prefs.setBool('swipe_gestures', v);
+
+  /// The player in a small window over everything else (see `Pip`).
+  static bool get pip => _prefs.getBool('pip') ?? false;
+  static set pip(bool v) => _prefs.setBool('pip', v);
 
   static int get seekSeconds => _prefs.getInt('seek_seconds') ?? 10;
   static set seekSeconds(int v) => _prefs.setInt('seek_seconds', v);
