@@ -639,7 +639,10 @@ class _DetailsScreenState extends State<DetailsScreen> {
       if (files.isEmpty) return;
       var used = 0;
       for (final file in files) {
-        final number = only?.number ?? episodeOfFile(file.name);
+        final number =
+            only?.number ??
+            ownEpisode(file.name, media) ??
+            episodeOfFile(file.name);
         final episode = season.where((e) => e.number == number).firstOrNull;
         if (episode == null) continue;
         await Downloads.instance.useFile(

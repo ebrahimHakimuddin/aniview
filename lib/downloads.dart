@@ -103,6 +103,9 @@ class Download {
       '${titleOf(media)} - Episode ${epNumber(number)}${dub ? ' (Dub)' : ''}'
           .replaceAll(RegExp(r'[\\/:*?"<>|]'), '');
 
+  /// What this download's own video may be called in its folder; any other there is the user's.
+  Set<String> get videoNames => {?video, '$name.mp4', '$name.mkv'};
+
   String get id => '${media['id']}-${epNumber(number)}-${dub ? 'dub' : 'sub'}';
 
   Episode get episode =>
@@ -692,6 +695,22 @@ class Downloads extends ChangeNotifier {
     Episode episode,
     String path, {
     String? name,
+  }) => _inTurn(() => _useFile(media, episode, path, name: name));
+
+  /// The user's files are taken in one at a time: a show opened twice in a row would add its own twice.
+  Future<T> _inTurn<T>(Future<T> Function() work) {
+    final result = _ownFilesTurn.then((_) => work());
+    _ownFilesTurn = result.then((_) {}, onError: (_) {});
+    return result;
+  }
+
+  Future<void> _ownFilesTurn = Future.value();
+
+  Future<void> _useFile(
+    Map media,
+    Episode episode,
+    String path, {
+    String? name,
   }) async {
     _requireStorage();
     final size = await File(path).length();
@@ -699,6 +718,12 @@ class Downloads extends ChangeNotifier {
       if (old.media['id'] == media['id'] &&
           old.number == episode.number &&
           (old.ownFile || DownloadQueue.needsDownload(old))) {
+        // The copy brought in earlier, picked again.
+        if (old.ownFile &&
+            old.video != null &&
+            p.equals(p.join(_dir(old).path, old.video), path)) {
+          return;
+        }
         await remove(old);
       }
     }
@@ -766,7 +791,10 @@ class Downloads extends ChangeNotifier {
   /// Finds the videos the user put in the download folder that are episodes of [media], and plays them from there.
   /// Returns how many were new.
   // ponytail: looked for when a show's page opens, by name; watch the folder if people expect it at once
-  Future<int> findOwnFiles(Map media, List<Episode> episodes) async {
+  Future<int> findOwnFiles(Map media, List<Episode> episodes) =>
+      _inTurn(() => _findOwnFiles(media, episodes));
+
+  Future<int> _findOwnFiles(Map media, List<Episode> episodes) async {
     if (!isDesktop || storageError != null || _moving) return 0;
     var found = 0;
     for (final path in await _strayVideos()) {
@@ -778,7 +806,7 @@ class Downloads extends ChangeNotifier {
       if (episode == null) continue;
       final old = _queue.entry(media, episode.number, false);
       if (!DownloadQueue.needsDownload(old)) continue;
-      await useFile(media, episode, path);
+      await _useFile(media, episode, path);
       found++;
     }
     return found;
@@ -786,43 +814,39 @@ class Downloads extends ChangeNotifier {
 
   /// The videos in the download folder that no download here put there.
   Future<List<String>> _strayVideos() async {
-    final ours = {
+    final known = {
       for (final d in items)
-        if (d.file != null) _ownPath(d) else _dir(d).path,
+        if (d.file != null) _ownPath(d),
       for (final file in Settings.ignoredFiles) p.join(_root.path, file),
+    };
+    final folders = {
+      for (final d in items)
+        if (d.file == null) _dir(d).path: d.videoNames,
     };
     final out = <String>[];
     Future<void> look(Directory dir) async {
-      await for (final entity in dir.list(followLinks: false)) {
-        if (ours.contains(entity.path)) continue;
-        if (entity is Directory) {
-          // An unfinished or forgotten download of ours: segments, not a video.
-          if (await File(p.join(entity.path, 'origin')).exists()) continue;
-          await look(entity);
-        } else if (isVideoName(entity.path)) {
-          out.add(entity.path);
+      final ours = folders[dir.path] ?? const {};
+      try {
+        await for (final entity in dir.list(followLinks: false)) {
+          if (entity is Directory) {
+            // A forgotten download of ours, whose video may be half written.
+            if (!folders.containsKey(entity.path) &&
+                await File(p.join(entity.path, 'origin')).exists()) {
+              continue;
+            }
+            await look(entity);
+          } else if (_theirs(p.basename(entity.path), ours) &&
+              !known.contains(entity.path)) {
+            out.add(entity.path);
+          }
         }
+      } on FileSystemException {
+        // A folder that can't be read doesn't hide the others.
       }
     }
 
-    try {
-      await look(_root);
-    } on FileSystemException {
-      return const [];
-    }
+    await look(_root);
     return out..sort();
-  }
-
-  static Future<bool> _holdsVideo(Directory dir) async {
-    if (await File(p.join(dir.path, 'origin')).exists()) return false;
-    await for (final entity in dir.list(followLinks: false)) {
-      if (entity is Directory
-          ? await _holdsVideo(entity)
-          : isVideoName(entity.path)) {
-        return true;
-      }
-    }
-    return false;
   }
 
   File _seasonFile(Map media) =>
@@ -867,13 +891,19 @@ class Downloads extends ChangeNotifier {
       } else if (d.storageUri case final tree?) {
         await AndroidApp.deleteDownloadFolder(tree, d.relativeFolder);
       } else {
-        await _dir(d).delete(recursive: true);
+        await _deleteFolder(d);
       }
     } catch (_) {} // nothing on disk yet
     if (!items.any((i) => i.media['id'] == d.media['id'])) {
       _seasonFile(d.media).delete().ignore();
     }
     await _saveAfterDelete();
+  }
+
+  /// Deletes [d]'s folder, unless the user put videos of their own in it, which stay.
+  Future<void> _deleteFolder(Download d) async {
+    final dir = _dir(d);
+    if (await clearFolder(dir, d.videoNames)) await dir.delete();
   }
 
   Future<void> _deleteGalleryCopy(Download d) async {
@@ -900,12 +930,15 @@ class Downloads extends ChangeNotifier {
     }
     for (final d in removed) {
       if (d.file != null || d.storageUri != null) continue;
-      await _dir(d).delete(recursive: true).then((_) {}, onError: (_) {});
+      await _deleteFolder(d).catchError((_) {});
     }
     // What's left over goes too, but never a folder the user put videos of their own in.
-    for (final entity in await _root.list().toList()) {
-      if (entity is Directory && !await _holdsVideo(entity)) {
-        await entity.delete(recursive: true);
+    for (final entity in await _root.list(followLinks: false).toList()) {
+      if (entity is! Directory) continue;
+      try {
+        if (await clearFolder(entity, const {})) await entity.delete();
+      } on FileSystemException {
+        // Not one AniView may read or delete: not its own.
       }
     }
     await _saveAfterDelete();
@@ -1152,11 +1185,7 @@ class Downloads extends ChangeNotifier {
       return 'Downloaded · not saved as MP4: ${e is PlatformException ? e.message : e}';
     }
     final keep = {video, for (final s in d.subtitles) s.url};
-    for (final file in await dir.list().toList()) {
-      if (!keep.contains(file.uri.pathSegments.last)) {
-        await file.delete(recursive: true);
-      }
-    }
+    await clearFolder(dir, d.videoNames, keep: keep);
     d
       ..video = video
       ..bytes = await File(out).length();
@@ -1182,7 +1211,7 @@ class Downloads extends ChangeNotifier {
   /// with nothing saved, when what it sends is an HLS playlist after all.
   Future<bool> _saveFile(Download d, VideoStream stream, Directory dir) async {
     // A part saved from another source is other video.
-    await prepareHlsFiles(dir, '${d.source}\n${d.ref}');
+    await prepareHlsFiles(dir, '${d.source}\n${d.ref}', ours: d.videoNames);
     final video = '${d.name}.mp4';
     final part = File('${dir.path}/$video.part');
     var have = await part.exists() ? await part.length() : 0;
@@ -1286,7 +1315,7 @@ class Downloads extends ChangeNotifier {
         ].join('\n');
       }
     }
-    await prepareHlsFiles(dir, '${d.source}\n${d.ref}');
+    await prepareHlsFiles(dir, '${d.source}\n${d.ref}', ours: d.videoNames);
     final queue = files.entries.toList().iterator;
     var done = 0;
     var stop = false;
@@ -1437,13 +1466,52 @@ Future<List<int>> _head(File file) async {
 /// Partial segments are reused only when they came from the same source's episode: another source names its files
 /// the same but they hold different video. (Not the segment addresses: those often carry a token that expires.)
 @visibleForTesting
-Future<void> prepareHlsFiles(Directory dir, String origin) async {
+Future<void> prepareHlsFiles(
+  Directory dir,
+  String origin, {
+  Set<String> ours = const {},
+}) async {
   final mark = File('${dir.path}/origin');
   if (await mark.exists() && await mark.readAsString() == origin) return;
-  for (final file in await dir.list().toList()) {
-    await file.delete(recursive: true);
-  }
+  await clearFolder(dir, ours);
   await mark.writeAsString(origin, flush: true);
+}
+
+final _segment = RegExp(r'^(?:seg|aud)\d{5}\.ts$');
+
+/// Whether [name], in a download's folder, is a video the user put there: not a segment, nor one of [ours].
+bool _theirs(String name, Set<String> ours) =>
+    isVideoName(name) && !_segment.hasMatch(name) && !ours.contains(name);
+
+/// Empties a download's folder of everything but [keep] and the videos the user put there, with the files named
+/// after them (subtitles). [ours] are the names the download's own video may have. True when nothing is left.
+Future<bool> clearFolder(
+  Directory dir,
+  Set<String> ours, {
+  Set<String> keep = const {},
+}) async {
+  final inside = await dir.list(followLinks: false).toList();
+  final stems = [
+    for (final f in inside)
+      if (f is! Directory && _theirs(p.basename(f.path), ours))
+        '${p.basenameWithoutExtension(f.path)}.',
+  ];
+  var empty = true;
+  for (final f in inside) {
+    final name = p.basename(f.path);
+    if (keep.contains(name) || stems.any(name.startsWith)) {
+      empty = false;
+    } else if (f is Directory) {
+      if (await clearFolder(f, const {})) {
+        await f.delete();
+      } else {
+        empty = false;
+      }
+    } else {
+      await f.delete();
+    }
+  }
+  return empty;
 }
 
 class _Cancelled implements Exception {}
