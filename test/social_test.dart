@@ -117,4 +117,53 @@ void main() {
     expect(find.byType(ThreadScreen), findsOneWidget);
     expect(find.textContaining('What an episode'), findsOneWidget);
   });
+
+  test(
+    "AniList's real titles, and those AniView gives, name their episode",
+    () {
+      Map t(String s) => {'title': s};
+      for (final (s, n) in [
+        (
+          '[Spoilers] The Apothecary Diaries Season 3 - Episode 11 Discussion ',
+          11,
+        ),
+        (
+          '[Spoilers] The Ramparts of Ice Season 2 – Episode 11 Discussion  ',
+          11,
+        ),
+        (
+          '[Spoilers] ACCA: 13-Territory Inspection Dept. - Episode 3 Discussion\n',
+          3,
+        ),
+        (
+          ' [Spoilers] Magic Knight Rayearth (2026) - Episode 10 Discussion  ',
+          10,
+        ),
+      ]) {
+        expect(threadForEpisode([t(s)], n), isNotNull, reason: s);
+        expect(threadForEpisode([t(s)], n + 1), isNull, reason: s);
+      }
+      for (final title in [
+        '86 EIGHTY-SIX',
+        'Episode of Bardock',
+        'Frieren',
+        'Mob Psycho 100 III',
+      ]) {
+        final m = {
+          'id': 1,
+          'title': {'romaji': title},
+        };
+        expect(
+          threadForEpisode([t(discussionTitle(m, 7))], 7),
+          isNotNull,
+          reason: title,
+        );
+        expect(
+          threadForEpisode([t(discussionTitle(m, 7))], 8),
+          isNull,
+          reason: title,
+        );
+      }
+    },
+  );
 }

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:aniview/settings.dart';
 import 'package:aniview/sources.dart';
 import 'package:aniview/torrent.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -539,6 +540,48 @@ void main() {
     expect(asked.last, '/torrents/2/update_only_files');
     expect(chosen['bbb'], [0]);
   });
+
+  test('an engine that stopped is started again, once', () async {
+    final dir = await Directory.systemTemp.createTemp('aniview_engine');
+    final program = File('${dir.path}/rqbit')
+      ..writeAsStringSync('#!/bin/sh\necho started >> "${dir.path}/starts"\n');
+    await Process.run('chmod', ['+x', program.path]);
+    const paths = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger
+          ..setMockMethodCallHandler(paths, (_) async => dir.path);
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(paths, null);
+      PeerEngine.api = null;
+      return dir.delete(recursive: true);
+    });
+    PeerEngine.program = program.path;
+    PeerEngine.api = Future.value('http://127.0.0.1:1'); // where it was
+    httpClient = MockClient((request) async {
+      if (request.url.port == 1) throw http.ClientException('refused');
+      if (request.url.path != '/torrents') return http.Response('{}', 200);
+      return http.Response(
+        jsonEncode({
+          'id': 1,
+          'details': {
+            'files': [
+              {'name': 'Show - 01.mkv', 'included': true},
+            ],
+          },
+        }),
+        200,
+      );
+    });
+    for (var i = 0; i < 2; i++) {
+      final url = await TorrentSource.play(
+        const Release('[G] Show - 01', 'ccc'),
+        (_) => true,
+      );
+      expect(url, endsWith('/torrents/1/stream/0'));
+      expect(Uri.parse(url).port, isNot(1));
+    }
+    expect(File('${dir.path}/starts').readAsLinesSync(), ['started']);
+  }, skip: Platform.isWindows);
 
   test(
     'SeaDex picks on Nyaa are read with their files; private ones are not',

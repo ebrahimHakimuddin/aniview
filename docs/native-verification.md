@@ -19,6 +19,8 @@ No platform has been certified by adding this gate.
    Save test output. The shared native test checks decoded 720/1080 heights from
    a 360/720/1080 master, separate audio presence, subtitles, seeking and local playback.
    Confirm audio is audible too; track discovery alone does not prove sound.
+   On a desktop, `fvm flutter test integration_test/desktop_player_test.dart -d linux` (or `windows`) plays a file from
+   the download folder through picture in picture and fullscreen, plain and maximized (needs ffmpeg, no fixture).
 3. Exercise the checks below in the candidate app. Attach logs/recordings to a
    durable HTTPS location. Automated fixture results cover only part of the gate.
 4. Submit the JSON report through **Native verification evidence** on the candidate
