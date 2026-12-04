@@ -18,6 +18,28 @@ void main() {
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
 
+  const screens = MethodChannel('dev.leanflutter.plugins/screen_retriever');
+
+  setUp(() {
+    const display = {
+      'id': '1',
+      'size': {'width': 1920.0, 'height': 1080.0},
+      'scaleFactor': 1.0,
+      'visiblePosition': {'dx': 0.0, 'dy': 0.0},
+      'visibleSize': {'width': 1920.0, 'height': 1080.0},
+    };
+    messenger.setMockMethodCallHandler(
+      screens,
+      (call) async => switch (call.method) {
+        'getPrimaryDisplay' => display,
+        'getAllDisplays' => {
+          'displays': [display],
+        },
+        _ => {'dx': 5.0, 'dy': 5.0},
+      },
+    );
+  });
+
   Future<void> open(WidgetTester tester) async {
     await tester.pumpWidget(
       MaterialApp(
@@ -132,16 +154,16 @@ void main() {
     await Pip.load();
     await open(tester);
     await tester.sendKeyEvent(LogicalKeyboardKey.keyP);
-    await tester.pump();
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 50));
     expect(Pip.shown.value, isTrue);
     expect(find.byTooltip('Back to the full window  (P)'), findsOneWidget);
     expect(find.byTooltip('Next episode  (N)'), findsNothing);
     expect(asked, containsAllInOrder(['bar hidden', 'top true', 'size 480.0']));
     asked.clear();
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-    await tester.pump();
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 50));
     expect(Pip.shown.value, isFalse);
     expect(
       asked,

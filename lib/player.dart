@@ -1236,7 +1236,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Widget get _videoView {
     final setting = Settings.subtitleAppearance.bottom;
     // Over the controls while they show: roughly their bottom bar's height (TV, desktop, phone).
-    final small = Pip.shown.value;
+    final small = _small;
     final bottom = small
         ? 8.0
         : controls && !locked
@@ -1635,7 +1635,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// What's over the video, or in the small window only the video and what that has of its own. The video stays first
   /// either way, so it plays on.
   List<Widget> _inWindow(List<Widget> all) =>
-      !Pip.shown.value ? all : [all.first, if (isDesktop) _deskPipOverlay()];
+      !_small ? all : [all.first, if (isDesktop) _deskPipOverlay()];
+
+  /// Whether the window is the small one, which on desktop it still is for a moment after it was told to grow: the
+  /// whole player's controls wouldn't fit yet.
+  bool get _small =>
+      Pip.shown.value || isDesktop && MediaQuery.sizeOf(context).width < 600;
 
   void _pipChanged() {
     if (!mounted) return;

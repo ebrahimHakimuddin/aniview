@@ -210,9 +210,21 @@ Future<void> setFullscreen(bool full) async {
 /// The window as it was before [shrinkWindow]; null while it isn't shrunk.
 ({Rect bounds, bool maximized, bool onTop})? _before;
 
+/// Shrinking and restoring take their turns: out again before it's in would find nothing to put back, and leave the
+/// window small.
+Future<void> _turn = Future.value();
+
+Future<void> _inTurn(Future<void> Function() work) {
+  final result = _turn.then((_) => work());
+  _turn = result.catchError((_) {});
+  return result;
+}
+
 /// Makes the window a small one in the bottom right corner, [ratio] wide to high, without a title bar and above the
 /// other windows, for the player's picture-in-picture.
-Future<void> shrinkWindow(double ratio) async {
+Future<void> shrinkWindow(double ratio) => _inTurn(() => _shrink(ratio));
+
+Future<void> _shrink(double ratio) async {
   if (_before != null) return;
   await setFullscreen(false);
   final maximized = await windowManager.isMaximized();
@@ -238,7 +250,9 @@ Future<void> shrinkWindow(double ratio) async {
 }
 
 /// Puts the window back as it was before [shrinkWindow].
-Future<void> restoreWindow() async {
+Future<void> restoreWindow() => _inTurn(_restore);
+
+Future<void> _restore() async {
   final before = _before;
   if (before == null) return;
   await windowManager.setAlwaysOnTop(before.onTop);
