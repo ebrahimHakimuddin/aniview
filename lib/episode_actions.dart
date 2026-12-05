@@ -7,6 +7,9 @@ import 'tv.dart' show remoteOnly;
 /// Something a show page offers for one of its episodes (see [ShowEpisodes.actionsFor]).
 enum EpisodeAction {
   play,
+
+  /// Play it from the site though it's downloaded, as for the other audio.
+  stream,
   markWatched,
   markUnwatched,
   download,
@@ -43,9 +46,8 @@ class ShowEpisodes {
 
   Downloads get _downloads => Downloads.instance;
 
-  /// The download that plays [e] offline, in either audio (see [Downloads.toPlay]).
-  Download? _offline(Episode e) =>
-      _downloads.toPlay(media, e.number, dub: dub, online: false);
+  /// The download that plays [e], in either audio (see [Downloads.toPlay]).
+  Download? _offline(Episode e) => _downloads.toPlay(media, e.number, dub: dub);
 
   /// What the player gets: everything from a site, else only the downloaded episodes.
   late final List<Episode> playable = site != null
@@ -73,6 +75,7 @@ class ShowEpisodes {
     final download = _downloads.entry(media, e.number, dub);
     return [
       if (canPlay(e)) EpisodeAction.play,
+      if (site != null && _offline(e) != null) EpisodeAction.stream,
       if (signedIn)
         watched ? EpisodeAction.markUnwatched : EpisodeAction.markWatched,
       if (site != null && download == null) EpisodeAction.download,
@@ -97,6 +100,7 @@ class ShowEpisodes {
 
   String label(EpisodeAction action) => switch (action) {
     EpisodeAction.play => 'Play',
+    EpisodeAction.stream => 'Stream ${dub ? 'dub' : 'sub'} instead',
     EpisodeAction.markWatched => 'Mark watched up to here',
     EpisodeAction.markUnwatched => 'Mark as unwatched',
     // Jellyfin keeps the file with all its audio.

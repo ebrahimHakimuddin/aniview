@@ -244,7 +244,7 @@ class DownloadQueue {
 
   /// The download entry (in any state) for this episode and audio.
   Download? entry(Map media, num number, bool dub) =>
-      (items as _IndexedDownloads).entry(media['id'], number, dub);
+      (items as _IndexedDownloads).entry(media, number, dub);
 
   /// Queues [episodes], skipping ones already queued or saved and retrying failed ones.
   void enqueue(
@@ -329,11 +329,24 @@ class _IndexedDownloads extends ListBase<Download> {
   Map<(Object?, num, bool), Download>? _byEpisode;
 
   /// The first download of this episode and audio, as a scan in list order finds it.
-  Download? entry(Object? mediaId, num number, bool dub) => (_byEpisode ??= {
-    for (final d in _list.reversed)
-      for (final audio in d.ownFile ? const [false, true] : [d.dub])
-        (d.media['id'], d.number, audio): d,
-  })[(mediaId, number, dub)];
+  /// A show is known by its AniList id and its MyAnimeList id: one opened from a MyAnimeList list may not have the
+  /// first yet.
+  Download? entry(Map media, num number, bool dub) {
+    final known = _byEpisode ??= {
+      for (final d in _list.reversed)
+        for (final audio in d.ownFile ? const [false, true] : [d.dub])
+          for (final id in _idsOf(d.media)) (id, d.number, audio): d,
+    };
+    return _idsOf(media)
+        .map((id) => known[(id, number, dub)])
+        .nonNulls
+        .firstOrNull;
+  }
+
+  static Iterable<Object> _idsOf(Map media) => {
+    ?media['id'] as Object?,
+    if (media['idMal'] case final mal?) 'mal:$mal',
+  };
 
   @override
   int get length => _list.length;
@@ -603,21 +616,17 @@ class Downloads extends ChangeNotifier {
   Download? find(Map media, num number, {bool? dub}) => items
       .where(
         (d) =>
-            d.media['id'] == media['id'] &&
+            Show(d.media).sameAs(media) &&
             d.number == number &&
             d.status == DownloadStatus.done &&
             (dub == null || d.dub == dub || d.ownFile),
       )
       .firstOrNull;
 
-  /// The download that plays episode [number]: one in the chosen audio while the site can be reached (else the
-  /// site streams it), or one in either audio when it can't (something plays rather than nothing).
-  Download? toPlay(
-    Map media,
-    num number, {
-    required bool dub,
-    required bool online,
-  }) => find(media, number, dub: online ? dub : null);
+  /// The download that plays episode [number], whether or not its site can be reached: one in the chosen audio, else
+  /// in the other.
+  Download? toPlay(Map media, num number, {required bool dub}) =>
+      find(media, number, dub: dub) ?? find(media, number);
 
   /// The download entry (in any state) for this episode and audio.
   Download? entry(Map media, num number, bool dub) =>
@@ -627,7 +636,7 @@ class Downloads extends ChangeNotifier {
   List<Download> forMedia(Map media) {
     final byNumber = <num, Download>{};
     for (final d in items) {
-      if (d.media['id'] == media['id'] && d.status == DownloadStatus.done) {
+      if (Show(d.media).sameAs(media) && d.status == DownloadStatus.done) {
         byNumber.putIfAbsent(d.number, () => d);
       }
     }
@@ -715,7 +724,7 @@ class Downloads extends ChangeNotifier {
     _requireStorage();
     final size = await File(path).length();
     for (final old in [...items]) {
-      if (old.media['id'] == media['id'] &&
+      if (Show(old.media).sameAs(media) &&
           old.number == episode.number &&
           (old.ownFile || DownloadQueue.needsDownload(old))) {
         // The copy brought in earlier, picked again.
@@ -854,7 +863,7 @@ class Downloads extends ChangeNotifier {
 
   /// Caches a show's episode list, only for shows with downloads.
   Future<void> saveSeason(Map media, List<Episode> season) async {
-    if (!items.any((d) => d.media['id'] == media['id'])) return;
+    if (!items.any((d) => Show(d.media).sameAs(media))) return;
     try {
       final file = _seasonFile(media);
       await file.parent.create(recursive: true);

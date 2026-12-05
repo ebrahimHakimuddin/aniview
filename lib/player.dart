@@ -60,6 +60,7 @@ class PlayerScreen extends StatefulWidget {
     required this.index,
     required this.dub,
     this.sourceName,
+    this.stream = false,
     this.backend,
     this.party,
   });
@@ -77,6 +78,9 @@ class PlayerScreen extends StatefulWidget {
   final List<Episode> episodes;
   final int index;
   final bool dub;
+
+  /// Streams the first episode even when it's downloaded.
+  final bool stream;
 
   /// Whether a player is open, when the remote's search key does nothing.
   static bool showing = false;
@@ -117,6 +121,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// Anime4K upscaling, where mpv plays (see player/upscaling.dart).
   Upscaler? _upscaler;
 
+  /// The episode to stream though it's downloaded: asked to, or its download wouldn't play.
+  late num? _streamed = widget.stream
+      ? widget.episodes[widget.index].number
+      : null;
+
   PlaybackSession _newSession(int index) => PlaybackSession(
     _episodes,
     index,
@@ -124,22 +133,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
     dub: widget.dub,
     site: _sourceName,
     downloaded: (episode) {
+      if (episode.number == _streamed) return null;
       final download = Downloads.instance.toPlay(
         widget.media,
         episode.number,
         dub: widget.dub,
-        online: _source != null,
       );
       return download == null ? null : Downloads.instance.streamFor(download);
     },
     downloadedDub: (episode) =>
         Downloads.instance
-            .toPlay(
-              widget.media,
-              episode.number,
-              dub: widget.dub,
-              online: _source != null,
-            )
+            .toPlay(widget.media, episode.number, dub: widget.dub)
             ?.dub ??
         widget.dub,
     allowSubFallback: Settings.fallbackToSub,
@@ -756,6 +760,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (at < 0) throw Exception('${picked.name} has no Episode $number');
       if (!mounted) return;
       _source = picked;
+      _streamed = number; // a download of it didn't do
       _siteName = picked.name;
       _episodes = episodes;
       session = _newSession(at);
@@ -774,6 +779,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
         icon: Icons.dns_rounded,
       );
       _play(next, at: _startAt);
+    } else if (session.fromDownload && session.fetch != null) {
+      _streamed = episode.number;
+      _hint(
+        "The download wouldn't play · streaming it",
+        icon: Icons.cloud_outlined,
+      );
+      _load(index, at: _startAt);
     } else {
       setState(() => error = e);
     }
@@ -1367,7 +1379,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
               current: index,
               media: widget.media,
               dub: widget.dub,
-              online: _source != null,
               onSelect: (i) {
                 _scaffold.currentState?.closeEndDrawer();
                 if (i != index) _load(i);
@@ -1797,7 +1808,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
               current: index,
               media: widget.media,
               dub: widget.dub,
-              online: _source != null,
               onSelect: (i) {
                 Navigator.pop(context);
                 if (i != index) _load(i);
@@ -2557,7 +2567,6 @@ class _EpisodeList extends StatefulWidget {
     required this.current,
     required this.media,
     required this.dub,
-    required this.online,
     required this.onSelect,
   });
 
@@ -2565,8 +2574,8 @@ class _EpisodeList extends StatefulWidget {
   final int current;
   final Map media;
 
-  /// The audio playing, and whether the site can be reached: which downloads would play (see [Downloads.toPlay]).
-  final bool dub, online;
+  /// The audio chosen.
+  final bool dub;
   final ValueChanged<int> onSelect;
 
   @override
@@ -2720,7 +2729,6 @@ class _EpisodeListState extends State<_EpisodeList> {
                               widget.media,
                               e.number,
                               dub: widget.dub,
-                              online: widget.online,
                             ) !=
                             null)
                           const Icon(Icons.download_done_rounded, size: 18),

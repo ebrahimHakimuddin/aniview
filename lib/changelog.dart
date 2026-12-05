@@ -14,8 +14,8 @@ typedef ChangelogEntry = ({IconData icon, String title, String body});
 const changelogHighlights = <ChangelogEntry>[
   (
     icon: Icons.folder_open_rounded,
-    title: 'Play files you already have',
-    body: 'Pick a video for an episode from its menu. On desktop, files you put in the download folder are found by name.',
+    title: 'Your downloads play first',
+    body: 'A downloaded episode plays from its download even when you’re online. Videos you already have work too: put them in the download folder on desktop, or choose one from an episode’s menu.',
   ),
   (
     icon: Icons.picture_in_picture_alt_rounded,

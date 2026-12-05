@@ -52,8 +52,8 @@ on-device when it can't take them. Each **catalog**
 **Search session** (`lib/search.dart`, `SearchSession`): a search as it's typed: waits for typing to pause, skips a
 single letter, browses by filters alone, drops answers to replaced searches, and pages on.
 
-**Offline playback**: a download plays instead of streaming only in the chosen audio while the site can be reached,
-and in either audio when it can't (`Downloads.toPlay`).
+**Downloads play first**: a downloaded episode plays from its download, online or not: in the chosen audio, else in the
+other (`Downloads.toPlay`). It streams only when asked to ("Stream instead"), or when the download won't play.
 
 **Own file** (`Downloads.useFile`, `lib/own_files.dart`): an episode played from a video the user already had, kept among
 the downloads but never fetched nor deleted (its **source** is "Your files"). Linux and Windows play it from where it is;

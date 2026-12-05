@@ -79,6 +79,7 @@ Future<void> _openPlayer(
   required List<Episode> episodes,
   required int index,
   required bool dub,
+  bool stream = false,
   PartySession? party,
 }) async {
   if (_playerOpening) {
@@ -100,6 +101,7 @@ Future<void> _openPlayer(
           episodes: episodes,
           index: index,
           dub: dub,
+          stream: stream,
           party: party,
           backend: showPlayerBackend(),
         ),
@@ -560,6 +562,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
   Future<void> _playEpisode(
     ShowEpisodes eps,
     Episode episode, {
+    bool stream = false,
     PartySession? party,
   }) async {
     final start = eps.start(episode);
@@ -577,6 +580,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
       episodes: start.episodes,
       index: start.index,
       dub: dub,
+      stream: stream,
       party: party,
     );
     _reloadRecord(); // progress and resume point changed
@@ -591,6 +595,8 @@ class _DetailsScreenState extends State<DetailsScreen> {
     switch (action) {
       case EpisodeAction.play:
         await _playEpisode(eps, episode);
+      case EpisodeAction.stream:
+        await _playEpisode(eps, episode, stream: true);
       case EpisodeAction.markWatched:
         await _markWatched(EpisodePlan.progressWatching(episode));
       case EpisodeAction.markUnwatched:
@@ -719,6 +725,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
                   leading: Icon(switch (a) {
                     EpisodeAction.markUnwatched => Icons.remove_done_rounded,
                     EpisodeAction.markWatched => Icons.done_all_rounded,
+                    EpisodeAction.stream => Icons.cloud_outlined,
                     _ => Icons.download_rounded,
                   }),
                   title: Text(eps.label(a)),
@@ -802,6 +809,27 @@ class _DetailsScreenState extends State<DetailsScreen> {
                     final episode = eps.single;
                     done();
                     _useFiles(season, only: episode);
+                  },
+                ),
+              if (site != null &&
+                  eps.length == 1 &&
+                  Downloads.instance.toPlay(
+                        media,
+                        eps.single.number,
+                        dub: dub,
+                      ) !=
+                      null)
+                IconButton(
+                  tooltip: 'Stream instead',
+                  icon: const Icon(Icons.cloud_outlined),
+                  onPressed: () {
+                    final episode = eps.single;
+                    done();
+                    _playEpisode(
+                      _showEpisodes(season, site),
+                      episode,
+                      stream: true,
+                    );
                   },
                 ),
               if (downloaded.isNotEmpty)

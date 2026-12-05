@@ -159,7 +159,7 @@ void main() {
       expect(await downloads.findOwnFiles(media, episodes), 1);
       expect(await downloads.findOwnFiles(media, episodes), 0);
       for (final dub in [false, true]) {
-        final d = downloads.toPlay(media, 10, dub: dub, online: true)!;
+        final d = downloads.toPlay(media, 10, dub: dub)!;
         final stream = downloads.streamFor(d);
         expect(stream.url, file.path);
         expect(stream.isLocal, isTrue);

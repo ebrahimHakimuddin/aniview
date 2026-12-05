@@ -49,7 +49,7 @@ extension type const Show(Map raw) {
 
   /// Whether [other] is the same show, by AniList id or, when one side lacks it, MyAnimeList id.
   bool sameAs(Map other) =>
-      raw['id'] == other['id'] ||
+      (raw['id'] != null && raw['id'] == other['id']) ||
       (raw['idMal'] != null && raw['idMal'] == other['idMal']);
   String get title => titleOf(raw);
   String? get cover => raw['coverImage']?['extraLarge'];
