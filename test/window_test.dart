@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:aniview/desktop.dart';
 import 'package:aniview/pip.dart';
 import 'package:aniview/platform.dart';
@@ -30,44 +32,47 @@ void main() {
     );
   });
 
-  test(
-    'a maximized window on Windows goes fullscreen without its title bar',
-    () async {
-      final asked = <String>[];
-      var full = false, maximized = true;
-      messenger.setMockMethodCallHandler(window, (call) async {
-        switch (call.method) {
-          case 'isFullScreen':
-            return full;
-          case 'isMaximized':
-            return maximized;
-          case 'setFullScreen':
-            full = call.arguments['isFullScreen'];
-            asked.add('full $full');
-          case 'setTitleBarStyle':
-            asked.add('bar ${call.arguments['titleBarStyle']}');
-        }
-        return null;
-      });
-      onWindows = true;
-      addTearDown(() {
-        onWindows = false;
-        messenger.setMockMethodCallHandler(window, null);
-      });
+  test('a maximized window on Windows is restored before it goes fullscreen, and maximized after', () async {
+    final asked = <String>[];
+    var full = false, maximized = true;
+    messenger.setMockMethodCallHandler(window, (call) async {
+      switch (call.method) {
+        case 'isFullScreen':
+          return full;
+        case 'isMaximized':
+          return maximized;
+        case 'setFullScreen':
+          full = call.arguments['isFullScreen'];
+          asked.add('full $full${maximized ? ' while maximized' : ''}');
+        case 'unmaximize' || 'maximize':
+          asked.add(call.method);
+          // Windows gets to it later.
+          Timer(
+            const Duration(milliseconds: 30),
+            () => maximized = call.method == 'maximize',
+          );
+      }
+      return null;
+    });
+    onWindows = true;
+    addTearDown(() {
+      onWindows = false;
+      messenger.setMockMethodCallHandler(window, null);
+    });
 
-      await setFullscreen(true);
-      await setFullscreen(false);
-      await setFullscreen(false); // the player closing, already out of it
-      expect(asked, ['bar hidden', 'full true', 'full false', 'bar normal']);
+    await setFullscreen(true);
+    await setFullscreen(false);
+    await setFullscreen(false); // the player closing, already out of it
+    expect(asked, ['unmaximize', 'full true', 'full false', 'maximize']);
+    expect(maximized, true);
 
-      // window_manager takes the bar off itself here.
-      asked.clear();
-      maximized = false;
-      await setFullscreen(true);
-      await setFullscreen(false);
-      expect(asked, ['full true', 'full false']);
-    },
-  );
+    // A window that wasn't maximized stays so.
+    asked.clear();
+    maximized = false;
+    await setFullscreen(true);
+    await setFullscreen(false);
+    expect(asked, ['full true', 'full false']);
+  });
 
   test('desktop: out again before it is in, and in before it is out', () async {
     var max = true, width = 1600.0, onTop = false;

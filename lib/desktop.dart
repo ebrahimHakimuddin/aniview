@@ -188,30 +188,50 @@ Future<void> setupWindow() async {
 @visibleForTesting
 bool onWindows = Platform.isWindows;
 
-bool _titleBarHidden = false;
+/// Whether leaving fullscreen maximizes the window again.
+bool _maximizeAfter = false;
 
 /// Covers the whole screen with the window, or puts it back.
 ///
-/// window_manager leaves a maximized window's title bar on when it goes fullscreen on Windows, and AniView opens
-/// maximized: the bar is taken off here first, and put back after.
-Future<void> setFullscreen(bool full) async {
+/// On Windows a maximized window is restored first and maximized again after: window_manager leaves such a window's
+/// title bar and borders on when it goes fullscreen, and its place wrong when it comes back. AniView opens maximized.
+Future<void> setFullscreen(bool full) => _inTurn(() => _fullscreen(full));
+
+Future<void> _fullscreen(bool full) async {
   if (await windowManager.isFullScreen() == full) return;
   if (full && onWindows && await windowManager.isMaximized()) {
-    _titleBarHidden = true;
-    await windowManager.setTitleBarStyle(TitleBarStyle.hidden);
+    _maximizeAfter = true;
+    await _unmaximize();
   }
   await windowManager.setFullScreen(full);
-  if (!full && _titleBarHidden) {
-    _titleBarHidden = false;
-    await windowManager.setTitleBarStyle(TitleBarStyle.normal);
+  if (!full && _maximizeAfter) {
+    _maximizeAfter = false;
+    await windowManager.maximize();
+    await _untilMaximized(true);
+  }
+}
+
+Future<void> _unmaximize() async {
+  await windowManager.unmaximize();
+  await _untilMaximized(false);
+}
+
+/// It takes the system a moment, and a size set before then is lost.
+Future<void> _untilMaximized(bool maximized) async {
+  for (
+    var i = 0;
+    i < 20 && await windowManager.isMaximized() != maximized;
+    i++
+  ) {
+    await Future<void>.delayed(const Duration(milliseconds: 25));
   }
 }
 
 /// The window as it was before [shrinkWindow]; null while it isn't shrunk.
 ({Rect bounds, bool maximized, bool onTop})? _before;
 
-/// Shrinking and restoring take their turns: out again before it's in would find nothing to put back, and leave the
-/// window small.
+/// Fullscreen, shrinking and restoring take their turns: out again before it's in would find nothing to put back, and
+/// leave the window small.
 Future<void> _turn = Future.value();
 
 Future<void> _inTurn(Future<void> Function() work) {
@@ -226,16 +246,10 @@ Future<void> shrinkWindow(double ratio) => _inTurn(() => _shrink(ratio));
 
 Future<void> _shrink(double ratio) async {
   if (_before != null) return;
-  await setFullscreen(false);
+  await _fullscreen(false);
   final maximized = await windowManager.isMaximized();
   final onTop = await windowManager.isAlwaysOnTop();
-  if (maximized) {
-    await windowManager.unmaximize();
-    // It takes the system a moment, and a size set before then is lost.
-    for (var i = 0; i < 20 && await windowManager.isMaximized(); i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 25));
-    }
-  }
+  if (maximized) await _unmaximize();
   _before = (
     bounds: await windowManager.getBounds(),
     maximized: maximized,
