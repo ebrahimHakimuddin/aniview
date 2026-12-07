@@ -48,6 +48,15 @@ void main() {
     );
     expect(pill.left, 16);
     expect(pill.right, closeTo(1375 / 3 - 16, .1));
+    // The pages know how much of them it covers, for what floats above it (Continue) and what they end with.
+    final page = find.descendant(
+      of: find.byKey(const ValueKey('pages')),
+      matching: find.byType(Scaffold),
+    );
+    expect(
+      MediaQuery.paddingOf(tester.element(page.first)).bottom,
+      closeTo(2000 / 3 - pill.top, .1),
+    );
 
     await tester.tap(find.byTooltip('Search'));
     await tester.pump(const Duration(milliseconds: 400));

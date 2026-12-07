@@ -536,36 +536,39 @@ class _HomeScreenState extends State<HomeScreen>
           return Scaffold(
             // Pages scroll on behind the navigation pill.
             extendBody: true,
-            body: Row(
-              children: [
-                if (wide)
-                  SafeArea(
-                    right: false,
-                    child: NavigationRail(
-                      selectedIndex: tab,
-                      onDestinationSelected: _select,
-                      groupAlignment: 0,
-                      destinations: [
-                        for (final (icon, selected, label) in [
-                          for (final p in _pages) p.destination,
-                        ])
-                          NavigationRailDestination(
-                            icon: Icon(icon),
-                            selectedIcon: Icon(selected),
-                            label: Text(label),
-                          ),
-                      ],
+            // The scaffold tells what is in it how much the pill covers: read from out here, a page wouldn't know.
+            body: Builder(
+              builder: (context) => Row(
+                children: [
+                  if (wide)
+                    SafeArea(
+                      right: false,
+                      child: NavigationRail(
+                        selectedIndex: tab,
+                        onDestinationSelected: _select,
+                        groupAlignment: 0,
+                        destinations: [
+                          for (final (icon, selected, label) in [
+                            for (final p in _pages) p.destination,
+                          ])
+                            NavigationRailDestination(
+                              icon: Icon(icon),
+                              selectedIcon: Icon(selected),
+                              label: Text(label),
+                            ),
+                        ],
+                      ),
+                    ),
+                  Expanded(
+                    key: const ValueKey('pages'),
+                    child: MediaQuery.removePadding(
+                      context: context,
+                      removeLeft: wide, // the rail is already clear of it
+                      child: _stack,
                     ),
                   ),
-                Expanded(
-                  key: const ValueKey('pages'),
-                  child: MediaQuery.removePadding(
-                    context: context,
-                    removeLeft: wide, // the rail is already clear of it
-                    child: _stack,
-                  ),
-                ),
-              ],
+                ],
+              ),
             ),
             bottomNavigationBar: wide
                 ? null
