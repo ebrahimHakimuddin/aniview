@@ -547,6 +547,8 @@ class _HomeScreenState extends State<HomeScreen>
                         selectedIndex: tab,
                         onDestinationSelected: _select,
                         groupAlignment: 0,
+                        // An unfolded phone on its side with the keyboard up is too short for all of them.
+                        scrollable: true,
                         destinations: [
                           for (final (icon, selected, label) in [
                             for (final p in _pages) p.destination,

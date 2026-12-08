@@ -1399,6 +1399,9 @@ class _DetailsScreenState extends State<DetailsScreen> {
           ),
           child: SafeArea(
             top: false,
+            // As the navigation pill: a foldable's clock takes room up by the top, not down here.
+            left: false,
+            right: false,
             child: Padding(
               padding: EdgeInsets.fromLTRB(side, 28, side, 12),
               // A button, not a bar across an unfolded phone or a tablet.

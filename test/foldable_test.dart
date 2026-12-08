@@ -8,17 +8,17 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 /// An iPhone Duo: closed, its clock sits down the right edge by the top; open, it's a small tablet.
 void _closed(WidgetTester tester) {
-  tester.view.physicalSize = const Size(1375, 2000);
+  tester.view.physicalSize = const Size(1398, 2034);
   tester.view.devicePixelRatio = 3;
-  tester.view.padding = const FakeViewPadding(right: 247, bottom: 100);
-  tester.view.viewPadding = const FakeViewPadding(right: 247, bottom: 100);
+  tester.view.padding = const FakeViewPadding(right: 252, bottom: 102);
+  tester.view.viewPadding = const FakeViewPadding(right: 252, bottom: 102);
 }
 
 void _open(WidgetTester tester) {
-  tester.view.physicalSize = const Size(2000, 1407);
+  tester.view.physicalSize = const Size(1900, 1336);
   tester.view.devicePixelRatio = 2;
-  tester.view.padding = const FakeViewPadding(right: 160, bottom: 40);
-  tester.view.viewPadding = const FakeViewPadding(right: 160, bottom: 40);
+  tester.view.padding = const FakeViewPadding(right: 168, bottom: 68);
+  tester.view.viewPadding = const FakeViewPadding(right: 168, bottom: 68);
 }
 
 void main() {
@@ -47,7 +47,7 @@ void main() {
       ),
     );
     expect(pill.left, 16);
-    expect(pill.right, closeTo(1375 / 3 - 16, .1));
+    expect(pill.right, closeTo(466 - 16, .1));
     // The pages know how much of them it covers, for what floats above it (Continue) and what they end with.
     final page = find.descendant(
       of: find.byKey(const ValueKey('pages')),
@@ -55,7 +55,7 @@ void main() {
     );
     expect(
       MediaQuery.paddingOf(tester.element(page.first)).bottom,
-      closeTo(2000 / 3 - pill.top, .1),
+      closeTo(678 - pill.top, .1),
     );
 
     await tester.tap(find.byTooltip('Search'));
@@ -76,6 +76,12 @@ void main() {
       matching: find.byIcon(Icons.search_rounded),
     );
     expect(IconTheme.of(tester.element(chosen.first)).color, scheme.primary);
+
+    // The keyboard leaves little height: the last page is still there to reach.
+    tester.view.viewInsets = const FakeViewPadding(bottom: 700);
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    tester.view.viewInsets = FakeViewPadding.zero;
 
     _closed(tester);
     await tester.pump();
@@ -103,7 +109,7 @@ void main() {
     );
     expect(
       tester.getRect(find.byKey(const Key('fab'))).right,
-      closeTo(1375 / 3 - 16, .1),
+      closeTo(466 - 16, .1),
     );
   });
 }
