@@ -21,6 +21,22 @@ void _open(WidgetTester tester) {
   tester.view.viewPadding = const FakeViewPadding(right: 168, bottom: 68);
 }
 
+/// Held upright, its clock is along the top like any tablet's.
+void _upright(WidgetTester tester) {
+  tester.view.physicalSize = const Size(1336, 1900);
+  tester.view.devicePixelRatio = 2;
+  tester.view.padding = const FakeViewPadding(top: 164, bottom: 68);
+  tester.view.viewPadding = const FakeViewPadding(top: 164, bottom: 68);
+}
+
+/// Any other phone.
+void _phone(WidgetTester tester) {
+  tester.view.physicalSize = const Size(1206, 2622);
+  tester.view.devicePixelRatio = 3;
+  tester.view.padding = const FakeViewPadding(top: 186, bottom: 102);
+  tester.view.viewPadding = const FakeViewPadding(top: 186, bottom: 102);
+}
+
 void main() {
   setUp(() async {
     SharedPreferences.setMockInitialValues({
@@ -32,7 +48,7 @@ void main() {
   testWidgets('opening the fold moves the navigation and keeps the page', (
     tester,
   ) async {
-    _closed(tester);
+    _phone(tester);
     addTearDown(tester.view.reset);
     await tester.pumpWidget(
       MaterialApp(theme: buildTheme(), home: const HomeScreen()),
@@ -47,7 +63,7 @@ void main() {
       ),
     );
     expect(pill.left, 16);
-    expect(pill.right, closeTo(466 - 16, .1));
+    expect(pill.right, closeTo(402 - 16, .1));
     // The pages know how much of them it covers, for what floats above it (Continue) and what they end with.
     final page = find.descendant(
       of: find.byKey(const ValueKey('pages')),
@@ -55,7 +71,7 @@ void main() {
     );
     expect(
       MediaQuery.paddingOf(tester.element(page.first)).bottom,
-      closeTo(678 - pill.top, .1),
+      closeTo(874 - pill.top, .1),
     );
 
     await tester.tap(find.byTooltip('Search'));
@@ -63,14 +79,31 @@ void main() {
     await tester.enterText(find.byType(TextField).first, 'frieren');
     final before = tester.state(find.byType(EditableText).first);
 
-    _open(tester);
-    await tester.pump();
-    expect(find.byType(FloatingNav), findsNothing);
+    // The Duo's clock strip holds the navigation, under the clock, and the page has the rest.
+    final rail = find.byType(NavigationRail);
+    final pages = find.byKey(const ValueKey('pages'));
+    for (final (pose, width) in [(_closed, 466.0), (_open, 950.0)]) {
+      pose(tester);
+      await tester.pump();
+      expect(find.byType(FloatingNav), findsNothing);
+      // At least the strip: large labels (the test font's are) take more.
+      expect(tester.getRect(rail).left, lessThanOrEqualTo(width - 84));
+      expect(tester.getRect(rail).right, width - 12);
+      expect(
+        tester
+            .getRect(find.descendant(of: rail, matching: find.text('Home')))
+            .top,
+        greaterThan(clockHeight),
+      );
+      expect(tester.getRect(pages).left, 0);
+      expect(tester.getRect(pages).right, tester.getRect(rail).left);
+      expect(MediaQuery.paddingOf(tester.element(page.first)).right, 0);
+      expect(tester.state(find.byType(EditableText).first), same(before));
+    }
     expect(tester.state(find.byType(EditableText).first), same(before));
     expect(find.text('frieren'), findsWidgets);
 
     // The chosen page's icon, readable on its tint.
-    final rail = find.byType(NavigationRail);
     final chosen = find.descendant(
       of: rail,
       matching: find.byIcon(Icons.search_rounded),
@@ -83,13 +116,34 @@ void main() {
     expect(tester.takeException(), isNull);
     tester.view.viewInsets = FakeViewPadding.zero;
 
-    _closed(tester);
+    _upright(tester);
+    await tester.pump();
+    expect(tester.getRect(rail).left, 0);
+    expect(tester.getRect(pages).right, 668);
+
+    _phone(tester);
     await tester.pump();
     expect(find.byType(NavigationRail), findsNothing);
     expect(tester.state(find.byType(EditableText).first), same(before));
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 5));
+  });
+
+  test('only a strip as wide as the clock, on one side, is one', () {
+    expect(clockStrip(const EdgeInsets.only(right: 84)), (
+      left: false,
+      width: 84.0,
+    ));
+    expect(clockStrip(const EdgeInsets.only(left: 84)), (
+      left: true,
+      width: 84.0,
+    ));
+    // A phone held sideways: a notch, a camera, a bar of buttons.
+    expect(clockStrip(const EdgeInsets.symmetric(horizontal: 62)), null);
+    expect(clockStrip(const EdgeInsets.only(left: 48)), null);
+    expect(clockStrip(const EdgeInsets.only(right: 48)), null);
+    expect(clockStrip(EdgeInsets.zero), null);
   });
 
   testWidgets('a floating button lines up with the pill', (tester) async {

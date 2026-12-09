@@ -980,6 +980,19 @@ class FloatingNav extends StatelessWidget {
   );
 }
 
+/// The strip down one side that an iPhone Duo keeps for its clock, battery and camera (84pt, closed or open on its
+/// side); null anywhere else. The system puts an app's own controls under them, and so does the navigation. A
+/// notch on a phone held sideways takes less, or takes it on both sides.
+({bool left, double width})? clockStrip(EdgeInsets padding) =>
+    switch ((padding.left, padding.right)) {
+      (< 24, >= 72 && final width) => (left: false, width: width),
+      (>= 72 && final width, < 24) => (left: true, width: width),
+      _ => null,
+    };
+
+/// How far down [clockStrip] the clock and the battery reach, closed (open, they end sooner).
+const clockHeight = 164.0;
+
 /// [ms] as a [Duration], or none with animations turned off in the system settings.
 Duration motionMs(BuildContext context, int ms) =>
     MediaQuery.disableAnimationsOf(context)

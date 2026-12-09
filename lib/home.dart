@@ -532,6 +532,7 @@ class _HomeScreenState extends State<HomeScreen>
       child: LayoutBuilder(
         builder: (context, box) {
           final wide = box.maxWidth >= 600;
+          final clock = clockStrip(MediaQuery.paddingOf(context));
           // One tree for both, so opening or closing a fold moves the navigation and keeps the pages as they are.
           return Scaffold(
             // Pages scroll on behind the navigation pill.
@@ -540,39 +541,24 @@ class _HomeScreenState extends State<HomeScreen>
             body: Builder(
               builder: (context) => Row(
                 children: [
-                  if (wide)
-                    SafeArea(
-                      right: false,
-                      child: NavigationRail(
-                        selectedIndex: tab,
-                        onDestinationSelected: _select,
-                        groupAlignment: 0,
-                        // An unfolded phone on its side with the keyboard up is too short for all of them.
-                        scrollable: true,
-                        destinations: [
-                          for (final (icon, selected, label) in [
-                            for (final p in _pages) p.destination,
-                          ])
-                            NavigationRailDestination(
-                              icon: Icon(icon),
-                              selectedIcon: Icon(selected),
-                              label: Text(label),
-                            ),
-                        ],
-                      ),
-                    ),
+                  if (clock == null && wide)
+                    SafeArea(right: false, child: _rail()),
+                  if (clock != null && clock.left) _clockRail(clock),
                   Expanded(
                     key: const ValueKey('pages'),
                     child: MediaQuery.removePadding(
                       context: context,
-                      removeLeft: wide, // the rail is already clear of it
+                      // The rail is already clear of it.
+                      removeLeft: clock?.left ?? wide,
+                      removeRight: clock?.left == false,
                       child: _stack,
                     ),
                   ),
+                  if (clock != null && !clock.left) _clockRail(clock),
                 ],
               ),
             ),
-            bottomNavigationBar: wide
+            bottomNavigationBar: wide || clock != null
                 ? null
                 : FloatingNav(
                     destinations: [for (final p in _pages) p.destination],
@@ -584,6 +570,47 @@ class _HomeScreenState extends State<HomeScreen>
       ),
     );
   }
+
+  /// The navigation down a side of the page.
+  Widget _rail({double? width}) => NavigationRail(
+    selectedIndex: tab,
+    onDestinationSelected: _select,
+    groupAlignment: 0,
+    minWidth: width,
+    // An unfolded phone on its side with the keyboard up is too short for all of them.
+    scrollable: true,
+    destinations: [
+      for (final (icon, selected, label) in [
+        for (final p in _pages) p.destination,
+      ])
+        NavigationRailDestination(
+          icon: Icon(icon),
+          selectedIcon: Icon(selected),
+          label: Text(label),
+        ),
+    ],
+  );
+
+  /// The navigation in an iPhone Duo's [clockStrip], under the clock: it stays put as the phone opens and closes.
+  Widget _clockRail(({bool left, double width}) clock) => Builder(
+    builder: (context) => Padding(
+      padding: EdgeInsets.only(
+        top: clockHeight,
+        // The clock is this much nearer the page than the edge.
+        left: clock.left ? 12 : 0,
+        right: clock.left ? 0 : 12,
+        bottom: MediaQuery.paddingOf(context).bottom,
+      ),
+      child: MediaQuery.removePadding(
+        context: context,
+        removeLeft: true,
+        removeTop: true,
+        removeRight: true,
+        removeBottom: true,
+        child: _rail(width: clock.width - 12),
+      ),
+    ),
+  );
 
   /// Desktop: its own shell (lib/desktop), made for a mouse, a keyboard and a window.
   Widget _desktop() => DeskShell(
