@@ -1032,6 +1032,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
           // Holds the button's place while things load.
           null =>
             snap.connectionState == ConnectionState.done ||
+                    sitesError != null || // nothing more is coming
                     saved.connectionState != ConnectionState.done
                 ? const SizedBox.shrink()
                 : SizedBox(
