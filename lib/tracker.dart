@@ -249,7 +249,9 @@ class Tracker {
         if (p != keep) await signOut(p);
       }
     }
-    await prefs.remove('tracker_order');
+    if (prefs.containsKey('tracker_order')) {
+      await prefs.remove('tracker_order');
+    }
   }
 
   /// The account signed in to, if any.
@@ -361,6 +363,20 @@ class Tracker {
 
   static final _ids = <String, (int?, int?)>{};
 
+  /// The ones being asked for, by the same key.
+  static final _resolving = <String, Future<(int?, int?)>>{};
+
+  static Future<(int?, int?)> _idsFor(String key, Map media) async {
+    if (_ids[key] case final known?) return known;
+    if (_resolving[key] case final asked?) return asked;
+    final asked = _resolving[key] = idsOf(media);
+    try {
+      return _ids[key] = await asked;
+    } finally {
+      _resolving.remove(key);
+    }
+  }
+
   /// Fills in whichever of the AniList/MAL ids a show is missing (MAL entries arrive without an
   /// AniList id, which streaming sources, downloads and history are keyed by). Until ani.zip answers,
   /// or for a show it doesn't know, the show keeps a `mal:<id>` key so it stays distinct from others.
@@ -370,7 +386,7 @@ class Tracker {
     if (media['id'] is int ? malId != null : malId == null) return true;
     final key = '${media['id'] is int ? media['id'] : 'mal:$malId'}';
     try {
-      final (anilistId, resolvedMal) = _ids[key] ??= await idsOf(media);
+      final (anilistId, resolvedMal) = await _idsFor(key, media);
       if (anilistId != null) media['id'] = anilistId;
       media['idMal'] ??= resolvedMal;
       return true;
@@ -616,17 +632,31 @@ class Tracker {
     var total = 0;
     for (final p in accounts) {
       final sent = <String, String>{};
-      for (final MapEntry(:key, :value) in _pending(prefs, p).entries) {
+      var saved = prefs.getString(p.pendingKey);
+      final jobs = _pending(prefs, p);
+      var queued = jobs; // the queue now, read again only once it has changed
+      for (final MapEntry(:key, :value) in jobs.entries) {
         // Signed out (or the token just expired): keep the rest for when you sign in again.
         if (!p.signedIn) break;
         // Replaced or dropped by a newer save since this started: that one wins.
         final json = jsonEncode(value);
-        if (jsonEncode(_pending(prefs, p)[key]) != json) continue;
+        final latest = prefs.getString(p.pendingKey);
+        if (latest != saved) {
+          saved = latest;
+          queued = _pending(prefs, p);
+        }
+        if (!identical(queued, jobs) && jsonEncode(queued[key]) != json) {
+          continue;
+        }
         if (await _push(p, value)) sent[key] = json;
       }
+      if (sent.isEmpty) continue;
       // Re-read: a save queued while this ran must not be overwritten.
       final pending = _pending(prefs, p)
-        ..removeWhere((key, value) => sent[key] == jsonEncode(value));
+        ..removeWhere(
+          (key, value) =>
+              sent.containsKey(key) && sent[key] == jsonEncode(value),
+        );
       await prefs.setString(p.pendingKey, jsonEncode(pending));
       total += sent.length;
     }

@@ -5,7 +5,7 @@ import 'package:http/http.dart' as http;
 
 import 'anilist.dart';
 import 'metadata.dart';
-import 'net.dart' show patience;
+import 'net.dart' show apiClient, patience;
 import 'settings.dart';
 import 'states.dart';
 import 'ui.dart';
@@ -43,7 +43,7 @@ class Jellyseerr {
   ) async {
     var server = address.trim().replaceFirst(RegExp(r'/+$'), '');
     if (!server.startsWith('http')) server = 'http://$server';
-    final res = await http
+    final res = await apiClient
         .post(
           Uri.parse('$server/api/v1/auth/jellyfin'),
           headers: {'Content-Type': 'application/json'},
@@ -74,8 +74,8 @@ class Jellyseerr {
     final headers = {'Cookie': cookie, 'Content-Type': 'application/json'};
     final res =
         await (body == null
-                ? http.get(uri, headers: headers)
-                : http.post(uri, headers: headers, body: jsonEncode(body)))
+                ? apiClient.get(uri, headers: headers)
+                : apiClient.post(uri, headers: headers, body: jsonEncode(body)))
             .timeout(patience);
     if (res.statusCode == 401 || (res.statusCode == 403 && body == null)) {
       // An expired session reads as forbidden; a refused request (no permission, over quota) says why instead.

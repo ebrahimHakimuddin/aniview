@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:app_links/app_links.dart';
@@ -41,21 +42,29 @@ Future<void> main() async {
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   // Downloads read where to keep their files from the settings.
   await Settings.load();
+  // A big library, or one on a drive that has to spin up, takes a while: the greeting plays meanwhile.
+  _downloadsLoaded.value = false;
+  unawaited(
+    Downloads.instance.load().whenComplete(() => _downloadsLoaded.value = true),
+  );
   await Future.wait([
     Tracker.load(),
-    Downloads.instance.load(),
     loadSystemAccent(),
     openPosterCache(),
     AndroidApp.buttonNavigation().then((v) => buttonNavigation = v),
     Pip.load(),
     // Nothing above reads the layout while loading, so its platform call needn't wait its turn.
     detectTv(layout: Settings.layout),
+    if (isDesktop) setupWindow(),
   ]);
-  if (isDesktop) await setupWindow();
   // Phones find it to pair as a remote and sign it in.
   if (deviceIsTv) TvLink.start().ignore();
   runApp(const App());
 }
+
+/// Whether the saved downloads have been read. Home waits for it: an episode opened before then (a notification, the
+/// launcher) would stream instead of playing its file, and one queued would be lost to the list still being read.
+final _downloadsLoaded = ValueNotifier(true);
 
 /// Bumped to rebuild the app from the top, as when the layout changes in settings.
 final appGeneration = ValueNotifier(0);
@@ -116,7 +125,20 @@ class _AppState extends State<App> with WidgetsBindingObserver {
         : isDesktop
         ? (context, child) => DesktopKeys(child: child!)
         : null,
-    home: const Welcome(child: HomeScreen()),
+    home: const Welcome(child: _Home()),
+  );
+}
+
+/// The home screen, once [_downloadsLoaded].
+class _Home extends StatelessWidget {
+  const _Home();
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: _downloadsLoaded,
+    builder: (context, loaded, home) =>
+        loaded ? home! : ColoredBox(color: scheme.surface),
+    child: const HomeScreen(),
   );
 }
 

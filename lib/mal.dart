@@ -8,7 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'anilist.dart';
 import 'desktop/sign_in.dart';
-import 'net.dart' show decodeJson, patience;
+import 'net.dart' show apiClient, decodeJson, patience;
 import 'platform.dart';
 
 /// MyAnimeList's API v2: public browsing, a stand-in for AniList's when it is down, and (signed in) your list.
@@ -25,6 +25,10 @@ class MAL {
   static String? _access, _refresh;
   static DateTime? _expires;
   static Map<String, dynamic>? _viewer;
+
+  /// [viewer] being asked, and the access being renewed (see [_bearer]), for whoever else wants it meanwhile.
+  static Future<Map<String, dynamic>>? _viewerLoad;
+  static Future<void>? _renewal;
 
   static bool get signedIn => _access != null;
 
@@ -78,7 +82,7 @@ class MAL {
   }
 
   static Future<void> _grant(Map<String, String> form) async {
-    final res = await http
+    final res = await apiClient
         .post(
           Uri.https('myanimelist.net', '/v1/oauth2/token'),
           body: {'client_id': clientId, ...form},
@@ -97,6 +101,7 @@ class MAL {
     _refresh = json['refresh_token'];
     _expires = DateTime.now().add(Duration(seconds: json['expires_in'] as int));
     _viewer = null;
+    if (form['grant_type'] != 'refresh_token') _viewerLoad = null;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('mal_access', _access!);
     await prefs.setString('mal_refresh', _refresh!);
@@ -122,7 +127,7 @@ class MAL {
   }
 
   static Future<void> logout() async {
-    _access = _refresh = _expires = _viewer = null;
+    _access = _refresh = _expires = _viewer = _viewerLoad = _renewal = null;
     final prefs = await SharedPreferences.getInstance();
     for (final key in ['mal_access', 'mal_refresh', 'mal_expires']) {
       await prefs.remove(key);
@@ -137,15 +142,26 @@ class MAL {
         (_expires?.isBefore(DateTime.now().add(const Duration(days: 1))) ??
             false)) {
       try {
-        await _grant({
-          'grant_type': 'refresh_token',
-          'refresh_token': _refresh!,
-        });
+        await (_renewal ?? _renew(_refresh!));
       } catch (_) {
         if (_access == null || !_expires!.isAfter(DateTime.now())) rethrow;
       }
     }
     return _access!;
+  }
+
+  /// Once for every request that finds the access expiring: MyAnimeList may retire a refresh token once it's used.
+  static Future<void> _renew(String refresh) async {
+    final renewal = _grant({
+      'grant_type': 'refresh_token',
+      'refresh_token': refresh,
+    });
+    _renewal = renewal;
+    try {
+      await renewal;
+    } finally {
+      if (identical(_renewal, renewal)) _renewal = null;
+    }
   }
 
   static Future<Map<String, dynamic>> _mine(
@@ -159,8 +175,8 @@ class MAL {
       Uri.https('api.myanimelist.net', '/v2/$path', query),
     )..headers['Authorization'] = 'Bearer ${await _bearer()}';
     if (form != null) request.bodyFields = form;
-    final res = await request
-        .send()
+    final res = await apiClient
+        .send(request)
         .then(http.Response.fromStream)
         .timeout(patience);
     if (res.statusCode == 401) await logout();
@@ -181,12 +197,23 @@ class MAL {
   /// {name, avatar:{large}} in AniList's shape.
   static Future<Map<String, dynamic>?> viewer() async {
     if (!signedIn) return null;
-    return _viewer ??= await _mine('GET', 'users/@me').then(
-      (me) => {
+    if (_viewer case final known?) return known;
+    if (_viewerLoad case final asked?) return asked;
+    final load = _mine('GET', 'users/@me').then(
+      (me) => <String, dynamic>{
         'name': me['name'],
         'avatar': {'large': me['picture']},
       },
     );
+    _viewerLoad = load;
+    try {
+      final viewer = await load;
+      // Not once signed out, or in to another account, meanwhile.
+      if (identical(_viewerLoad, load)) _viewer = viewer;
+      return viewer;
+    } finally {
+      if (identical(_viewerLoad, load)) _viewerLoad = null;
+    }
   }
 
   /// Your totals in the shape of [AniList.stats]. MyAnimeList keeps no activity history, so there's none.
@@ -336,7 +363,7 @@ class MAL {
     String path,
     Map<String, String> query,
   ) async {
-    final res = await http
+    final res = await apiClient
         .get(
           Uri.https('api.myanimelist.net', '/v2/$path', query),
           headers: {'X-MAL-CLIENT-ID': clientId},

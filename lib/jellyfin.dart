@@ -2,8 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:http/http.dart' as http;
-
 import 'anilist.dart';
 import 'history.dart';
 import 'metadata.dart';
@@ -45,7 +43,7 @@ class Jellyfin extends Source {
   }
 
   static Future<dynamic> _post(String url, [Object? body]) async {
-    final res = await http
+    final res = await apiClient
         .post(
           Uri.parse(url),
           headers: {
@@ -63,6 +61,7 @@ class Jellyfin extends Source {
   }
 
   static void _save(String server, Map session) {
+    _libraries.clear();
     Settings.jellyfinServer = server;
     Settings.jellyfinToken = session['AccessToken'];
     Settings.jellyfinUser = session['User']['Id'];
@@ -93,7 +92,7 @@ class Jellyfin extends Source {
     required bool Function() cancelled,
   }) async {
     final server = _server(address);
-    final enabled = await http
+    final enabled = await apiClient
         .get(Uri.parse('$server/QuickConnect/Enabled'))
         .timeout(patience);
     if (enabled.body != 'true') {
@@ -105,7 +104,7 @@ class Jellyfin extends Source {
     while (!cancelled()) {
       await Future<void>.delayed(const Duration(seconds: 2));
       final state = jsonDecode(
-        (await http
+        (await apiClient
                 .get(
                   Uri.parse('$server/QuickConnect/Connect?secret=$secret'),
                   headers: {'Authorization': _authorization()},
@@ -127,6 +126,7 @@ class Jellyfin extends Source {
   }
 
   static void signOut() {
+    _libraries.clear();
     Settings.jellyfinToken = '';
     Settings.jellyfinUser = '';
   }
@@ -144,10 +144,24 @@ class Jellyfin extends Source {
           as List;
 
   /// The whole library, read only when a show isn't found by searching its titles (the server can't look items up
-  /// by provider id: `AnyProviderIdEquals` is ignored).
-  late final Future<List> _library = _items(
-    'Fields=ProviderIds&EnableImages=false',
-  );
+  /// by provider id: `AnyProviderIdEquals` is ignored). Kept until another server or user is signed in to.
+  Future<_Library> get _library {
+    final key = (base, user, net);
+    if (_libraries[key] case final kept?) return kept;
+    final library = _items('Fields=ProviderIds&EnableImages=false')
+        .then(_Library.new);
+    _libraries[key] = library;
+    library.then<void>(
+      (_) {},
+      onError: (_) {
+        if (identical(_libraries[key], library)) _libraries.remove(key);
+      },
+    );
+    return library;
+  }
+
+  /// By server, user and the [Net] it's read through (each test's own).
+  static final _libraries = <(String, String, Net), Future<_Library>>{};
 
   @override
   Future<List<SearchResult>> search(String query) async => [
@@ -188,24 +202,15 @@ class Jellyfin extends Source {
           t.replaceFirst(suffix, '').toLowerCase(),
         ],
     };
-    Map? find(List items) {
-      final kind = [
-        for (final i in items)
-          if ((i['Type'] == 'Movie') == movie) i,
-      ];
-      Map? by(String provider, Object? id) => id == null
-          ? null
-          : kind
-                .where((i) => '${i['ProviderIds']?[provider]}' == '$id')
-                .firstOrNull;
+    Map? find(_Library library) {
+      Map? by(String provider, Object? id) =>
+          library.byProvider(provider, id, movie: movie);
       return by('AniList', media['id']) ??
           by('AniDB', ids['anidb_id']) ??
           by('Tvdb', ids['thetvdb_id']) ??
           by('Tmdb', ids['themoviedb_id']) ??
           by('Imdb', ids['imdb_id']) ??
-          kind
-              .where((i) => titles.contains('${i['Name']}'.toLowerCase()))
-              .firstOrNull;
+          library.byTitle(titles, movie: movie);
     }
 
     final found = await Future.wait([
@@ -214,7 +219,8 @@ class Jellyfin extends Source {
           'searchTerm=${Uri.encodeQueryComponent(t)}&Limit=10&Fields=ProviderIds&EnableImages=false',
         ),
     ]);
-    final item = find([for (final f in found) ...f]) ?? find(await _library);
+    final item =
+        find(_Library([for (final f in found) ...f])) ?? find(await _library);
     if (item == null) return null;
     if (movie) return 'movie/${item['Id']}';
     // Found by the entry's own AniList or AniDB id, the series is that entry alone (anime-ordered): it starts at its
@@ -362,7 +368,7 @@ class Jellyfin extends Source {
   /// Tells the server how far episode [item] has been watched, so its own apps resume there and mark it played.
   Future<void> report(String item, Duration position, Duration duration) async {
     final played = WatchHistory.finished(position, duration);
-    final res = await http
+    final res = await apiClient
         .post(
           Uri.parse('$base/UserItems/$item/UserData?userId=$user'),
           headers: {..._headers, 'Content-Type': 'application/json'},
@@ -391,6 +397,9 @@ class Jellyfin extends Source {
     return AniList.byIds([...ids.whereType<int>().toSet()]);
   }
 
+  /// The AniList ids ani.zip answered, by its query: the server's newest shows are mostly the same ones each time.
+  static final _aniListIds = <String, int>{};
+
   static Future<int?> _aniListId(Map providers) async {
     if (int.tryParse('${providers['AniList']}') case final id?) return id;
     // A TMDB id names a movie or a series, so it's asked last.
@@ -401,14 +410,52 @@ class Jellyfin extends Source {
       ('Tmdb', 'themoviedb_id'),
     ]) {
       if (providers[provider] case final String id) {
+        final query = '$param=$id';
+        if (_aniListIds[query] case final known?) return known;
         try {
-          return jsonDecode(
-                await fetch('https://api.ani.zip/mappings?$param=$id'),
-              )['mappings']?['anilist_id']
-              as int?;
+          // Only the id is kept: thirty shows' whole answers would push out the ones shown.
+          final found =
+              (await mappingsBy(query, keep: false))['mappings']?['anilist_id']
+                  as int?;
+          if (found != null) _aniListIds[query] = found;
+          return found;
         } catch (_) {} // unknown to ani.zip under this id: try the next
       }
     }
     return null;
+  }
+}
+
+/// Library items to look shows up in, each by the first item that answers.
+class _Library {
+  _Library(List items) {
+    for (final (n, i as Map) in items.indexed) {
+      final movie = i['Type'] == 'Movie';
+      for (final MapEntry(:key, :value)
+          in (i['ProviderIds'] as Map? ?? const {}).entries) {
+        _byProvider.putIfAbsent((movie, '$key', '$value'), () => i);
+      }
+      _byTitle.putIfAbsent((movie, '${i['Name']}'.toLowerCase()), () => (n, i));
+    }
+  }
+
+  final _byProvider = <(bool, String, String), Map>{};
+
+  /// With its place, as a show goes by several titles.
+  final _byTitle = <(bool, String), (int, Map)>{};
+
+  Map? byProvider(String provider, Object? id, {required bool movie}) =>
+      id == null ? null : _byProvider[(movie, provider, '$id')];
+
+  /// The first item called any of [titles] (lowercase).
+  Map? byTitle(Iterable<String> titles, {required bool movie}) {
+    (int, Map)? first;
+    for (final title in titles) {
+      final found = _byTitle[(movie, title)];
+      if (found != null && (first == null || found.$1 < first.$1)) {
+        first = found;
+      }
+    }
+    return first?.$2;
   }
 }

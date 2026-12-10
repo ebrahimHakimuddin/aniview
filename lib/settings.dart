@@ -233,6 +233,12 @@ class Settings {
   static late SharedPreferences _prefs;
   static bool _loaded = false;
 
+  // Settings kept as JSON that are read often, each with the saved text it was decoded from: another text (a setter
+  // ran, or [load] with other preferences) is decoded anew, so these can't go stale.
+  static (String?, double?, SubtitleAppearance)? _subtitleAppearance;
+  static (String?, Map<String, String>)? _groups;
+  static (String?, Map<String, dynamic>)? _remotes;
+
   static Future<void> load() async {
     _prefs = await SharedPreferences.getInstance();
     _loaded = true;
@@ -366,11 +372,19 @@ class Settings {
 
   static SubtitleAppearance get subtitleAppearance {
     try {
-      final saved = jsonDecode(_prefs.getString('subtitle_appearance') ?? '{}');
-      return SubtitleAppearance.fromJson({
-        'size': _prefs.getDouble('subtitle_size') ?? 22,
+      final text = _prefs.getString('subtitle_appearance');
+      final size = _prefs.getDouble('subtitle_size');
+      if (_subtitleAppearance case (final from, final fromSize, final value)
+          when identical(from, text) && fromSize == size) {
+        return value;
+      }
+      final saved = jsonDecode(text ?? '{}');
+      final value = SubtitleAppearance.fromJson({
+        'size': size ?? 22,
         if (saved is Map) ...saved,
       });
+      _subtitleAppearance = (text, size, value);
+      return value;
     } catch (_) {
       return const SubtitleAppearance();
     }
@@ -505,7 +519,7 @@ class Settings {
   /// first for its other episodes. The most recent 200 shows.
   static String? torrentGroup(String show) => _torrentGroups[show];
   static void rememberTorrentGroup(String show, String group) {
-    final groups = _torrentGroups
+    final groups = {..._torrentGroups}
       ..remove(show)
       ..[show] = group;
     while (groups.length > 200) {
@@ -514,16 +528,20 @@ class Settings {
     _prefs.setString('torrent_groups', jsonEncode(groups));
   }
 
+  /// Shared between reads: copied before it's changed.
   static Map<String, String> get _torrentGroups {
-    try {
-      return {
-        ...(jsonDecode(
-          (_loaded ? _prefs.getString('torrent_groups') : null) ?? '{}',
-        ) as Map).cast<String, String>(),
-      };
-    } catch (_) {
-      return {};
+    final text = _loaded ? _prefs.getString('torrent_groups') : null;
+    if (_groups case (final from, final groups) when identical(from, text)) {
+      return groups;
     }
+    Map<String, String> groups;
+    try {
+      groups = {...(jsonDecode(text ?? '{}') as Map).cast<String, String>()};
+    } catch (_) {
+      groups = const {};
+    }
+    _groups = (text, groups);
+    return groups;
   }
 
   /// Whether the show's main button and the player's next episode pass over filler (see filler.dart).
@@ -583,8 +601,18 @@ class Settings {
       _prefs.setStringList('remote_keys', v);
 
   /// TVs this phone is a remote for: TV id → {key, name, address}.
-  static Map<String, dynamic> get tvRemotes =>
-      jsonDecode(_prefs.getString('tv_remotes') ?? '{}');
+  static Map<String, dynamic> get tvRemotes {
+    final text = _prefs.getString('tv_remotes');
+    final Map<String, dynamic> remotes;
+    if (_remotes case (final from, final known) when identical(from, text)) {
+      remotes = known;
+    } else {
+      remotes = jsonDecode(text ?? '{}') as Map<String, dynamic>;
+      _remotes = (text, remotes);
+    }
+    return {...remotes}; // the caller's own to change
+  }
+
   static set tvRemotes(Map<String, dynamic> v) =>
       _prefs.setString('tv_remotes', jsonEncode(v));
 

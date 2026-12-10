@@ -324,19 +324,39 @@ List<({Map media, int episodes})> behindOn(
   List current,
   List<Map> released, {
   required (String, int) season,
-}) => [
-  for (final m in current.cast<Map>())
-    if (airingNow(m, season))
-      if ((Show(m).newestOut ??
-                  released
-                          .where((r) => Show(m).sameAs(r['media'] as Map))
-                          .firstOrNull?['episode']
-                      as int? ??
-                  0) -
-              Show(m).progress
-          case final left when left > 0)
-        (media: m, episodes: left),
-];
+}) {
+  // Only made when an entry doesn't say what airs next.
+  late final newest = _Released(released);
+  return [
+    for (final m in current.cast<Map>())
+      if (airingNow(m, season))
+        if ((Show(m).newestOut ?? newest.of(m)?['episode'] as int? ?? 0) -
+                Show(m).progress
+            case final left when left > 0)
+          (media: m, episodes: left),
+  ];
+}
+
+/// Released episodes to look shows up in, by either id (see [Show.sameAs]).
+class _Released {
+  _Released(this.slots) {
+    for (final (i, slot) in slots.indexed) {
+      final media = slot['media'] as Map;
+      if (media['id'] case final id?) _byId.putIfAbsent(id, () => i);
+      if (media['idMal'] case final id?) _byMal.putIfAbsent(id, () => i);
+    }
+  }
+
+  final List<Map> slots;
+  final _byId = <Object, int>{}, _byMal = <Object, int>{};
+
+  /// The first one of [media]'s.
+  Map? of(Map media) => switch ((_byId[media['id']], _byMal[media['idMal']])) {
+    (final a?, final b?) => slots[a < b ? a : b],
+    (final i?, null) || (null, final i?) => slots[i],
+    _ => null,
+  };
+}
 
 /// Whether [released] is needed to tell what's behind on [current] (see [behindOn]).
 bool needsReleased(List current, (String, int) season) => current.any(
