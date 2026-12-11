@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
 import '../analytics.dart';
@@ -46,25 +47,50 @@ class _DeskMyListState extends State<DeskMyList> {
   String status = ListStatus.current.value;
   bool table = false, selecting = false;
   _Sort sort = _Sort.list;
-  String filter = '';
+
+  /// What's typed to narrow the list. A notifier, not state: typing redraws the list, and only when it finds others.
+  final filter = ValueNotifier('');
   final picking = Picking();
   final _filter = TextEditingController();
 
   @override
   void initState() {
     super.initState();
-    picking.addListener(() => setState(() {}));
+    picking.addListener(_picksChanged);
     Analytics.screen('/list', title: 'My list');
+  }
+
+  @override
+  void didUpdateWidget(DeskMyList old) {
+    super.didUpdateWidget(old);
+    // The feed changed, maybe inside the shows themselves (a progress they're sorted by).
+    _shownFor = null;
   }
 
   @override
   void dispose() {
     picking.dispose();
+    filter.dispose();
     _filter.dispose();
     super.dispose();
   }
 
   bool get _picking => selecting || picking.active;
+
+  /// Whether the page was built picking.
+  bool _builtPicking = false;
+
+  /// Only entering or leaving picking rebuilds the page; the items and the bar listen for the rest.
+  void _picksChanged() {
+    if (_picking != _builtPicking) setState(() {});
+  }
+
+  /// An item that follows its own pick: whether it's picked, or null when not picking.
+  Widget _pickable(Map media, Widget Function(bool? selected) builder) => Watch(
+    listenable: picking,
+    value: () => _picking ? picking.has(media) : null,
+    builder: (_, selected) => builder(selected),
+  );
 
   void _toggle(Map media) {
     selecting = true;
@@ -76,11 +102,26 @@ class _DeskMyListState extends State<DeskMyList> {
     setState(() => selecting = false);
   }
 
+  /// The last answer of [_shown], and what it was for.
+  List _lastShown = const [];
+  (Map<String, List>, String status, String filter, _Sort)? _shownFor;
+
+  /// The shows of the tab, filtered and sorted; the very same list for as long as it would hold the same shows.
   List _shown(Map<String, List> lists) {
+    final q = filter.value.trim().toLowerCase();
+    final wanted = (lists, status, q, sort);
+    if (wanted != _shownFor) {
+      _shownFor = wanted;
+      final shown = _find(lists, q);
+      if (!listEquals(shown, _lastShown)) _lastShown = shown;
+    }
+    return _lastShown;
+  }
+
+  List _find(Map<String, List> lists, String q) {
     var shown = status == _all
         ? [for (final l in lists.values) ...l]
         : [...?lists[status]];
-    final q = filter.trim().toLowerCase();
     if (q.isNotEmpty) {
       shown = [
         for (final m in shown)
@@ -131,6 +172,7 @@ class _DeskMyListState extends State<DeskMyList> {
 
   @override
   Widget build(BuildContext context) {
+    _builtPicking = _picking;
     if (!Tracker.signedIn) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -156,7 +198,6 @@ class _DeskMyListState extends State<DeskMyList> {
       builder: (context, snap) {
         final lists = snap.data ?? const <String, List>{};
         final total = lists.values.fold(0, (n, l) => n + l.length);
-        final shown = _shown(lists);
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -166,13 +207,26 @@ class _DeskMyListState extends State<DeskMyList> {
             Expanded(
               child: Stack(
                 children: [
-                  Positioned.fill(child: _body(snap, shown)),
+                  Positioned.fill(
+                    child: Watch(
+                      listenable: filter,
+                      // With nothing found, what was typed is shown too.
+                      value: () {
+                        final shown = _shown(lists);
+                        return (shown, shown.isEmpty ? filter.value : '');
+                      },
+                      builder: (_, found) => _body(snap, found.$1),
+                    ),
+                  ),
                   if (_picking)
                     Align(
                       alignment: Alignment.bottomCenter,
                       child: Padding(
                         padding: const EdgeInsets.only(bottom: 24),
-                        child: _selectionBar(shown),
+                        child: ListenableBuilder(
+                          listenable: picking,
+                          builder: (_, _) => _selectionBar(lists),
+                        ),
                       ),
                     ),
                 ],
@@ -190,23 +244,27 @@ class _DeskMyListState extends State<DeskMyList> {
     actions: [
       SizedBox(
         width: 240,
-        child: TextField(
-          controller: _filter,
-          onChanged: (v) => setState(() => filter = v),
-          decoration: InputDecoration(
-            hintText: 'Search this list',
-            isDense: true,
-            contentPadding: const EdgeInsets.symmetric(vertical: 12),
-            prefixIcon: const Icon(Icons.filter_list_rounded, size: 20),
-            suffixIcon: filter.isEmpty
-                ? null
-                : IconButton(
-                    icon: const Icon(Icons.close_rounded, size: 18),
-                    onPressed: () {
-                      _filter.clear();
-                      setState(() => filter = '');
-                    },
-                  ),
+        child: Watch(
+          listenable: filter,
+          value: () => filter.value.isEmpty,
+          builder: (_, empty) => TextField(
+            controller: _filter,
+            onChanged: (v) => filter.value = v,
+            decoration: InputDecoration(
+              hintText: 'Search this list',
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(vertical: 12),
+              prefixIcon: const Icon(Icons.filter_list_rounded, size: 20),
+              suffixIcon: empty
+                  ? null
+                  : IconButton(
+                      icon: const Icon(Icons.close_rounded, size: 18),
+                      onPressed: () {
+                        _filter.clear();
+                        filter.value = '';
+                      },
+                    ),
+            ),
           ),
         ),
       ),
@@ -239,11 +297,11 @@ class _DeskMyListState extends State<DeskMyList> {
   );
 
   /// The shared selection bar, floating over the foot of the list.
-  Widget _selectionBar(List shown) => SelectionBar(
+  Widget _selectionBar(Map<String, List> lists) => SelectionBar(
     count: picking.count,
     onDone: _done,
     busy: picking.busy,
-    onAll: () => picking.selectAll(shown.cast<Map>()),
+    onAll: () => picking.selectAll(_shown(lists).cast<Map>()),
     actions: [
       PopupMenuButton<String>(
         enabled: picking.active && !picking.busy,
@@ -347,8 +405,8 @@ class _DeskMyListState extends State<DeskMyList> {
     if (shown.isEmpty) {
       return EmptyState(
         icon: Icons.video_library_outlined,
-        title: filter.isNotEmpty
-            ? 'Nothing matches "$filter"'
+        title: filter.value.isNotEmpty
+            ? 'Nothing matches "${filter.value}"'
             : 'Nothing ${status == _all ? 'on your list' : ListStatus.labels[status]!.toLowerCase()}',
       );
     }
@@ -360,24 +418,37 @@ class _DeskMyListState extends State<DeskMyList> {
     gridDelegate: const DeskPosterGrid(),
     itemCount: shown.length,
     itemBuilder: (context, i) {
-      final poster = DeskPoster(
+      final poster = _pickable(
         shown[i],
-        onChanged: () => widget.onReload(force: true),
-        selected: _picking ? picking.has(shown[i]) : null,
-        onToggle: () => _toggle(shown[i]),
+        (selected) => DeskPoster(
+          shown[i],
+          onChanged: () => widget.onReload(force: true),
+          selected: selected,
+          onToggle: () => _toggle(shown[i]),
+        ),
       );
       return i < 18 ? Reveal(index: i, child: poster) : poster;
     },
   );
 
-  Widget _table(List shown) => ListView.builder(
-    padding: const EdgeInsets.fromLTRB(deskMargin, 4, deskMargin, 48),
-    itemCount: shown.length,
-    itemBuilder: (context, i) => _Row(
-      shown[i],
-      selected: _picking ? picking.has(shown[i]) : null,
-      onToggle: () => _toggle(shown[i]),
-      onChanged: () => widget.onReload(force: true),
+  Widget _table(List shown) => LayoutBuilder(
+    builder: (context, box) => ListView.builder(
+      padding: const EdgeInsets.fromLTRB(deskMargin, 4, deskMargin, 48),
+      itemCount: shown.length,
+      // A row is as tall as its poster, unless the text wraps or outgrows it: in a narrow window, or enlarged.
+      itemExtent:
+          box.maxWidth >= 800 && MediaQuery.textScalerOf(context).scale(14) < 16
+          ? _Row.extent
+          : null,
+      itemBuilder: (context, i) => _pickable(
+        shown[i],
+        (selected) => _Row(
+          shown[i],
+          selected: selected,
+          onToggle: () => _toggle(shown[i]),
+          onChanged: () => widget.onReload(force: true),
+        ),
+      ),
     ),
   );
 }
@@ -390,6 +461,10 @@ class _Row extends StatelessWidget {
     required this.onToggle,
     required this.onChanged,
   });
+
+  /// The poster, the padding round it and the gap to the next row.
+  static const extent = _poster + 2 * _inset + _gap;
+  static const _poster = 64.0, _inset = 8.0, _gap = 4.0;
 
   final Map media;
   final bool? selected;
@@ -421,8 +496,8 @@ class _Row extends StatelessWidget {
       onSecondary: (_) => onToggle(),
       builder: (context, hovered) => AnimatedContainer(
         duration: motionMs(context, 120),
-        margin: const EdgeInsets.only(bottom: 4),
-        padding: const EdgeInsets.all(8),
+        margin: const EdgeInsets.only(bottom: _gap),
+        padding: const EdgeInsets.all(_inset),
         decoration: BoxDecoration(
           color: selected == true
               ? scheme.primary.withValues(alpha: .14)
@@ -449,7 +524,7 @@ class _Row extends StatelessWidget {
               borderRadius: BorderRadius.circular(radiusMedium),
               child: SizedBox(
                 width: 44,
-                height: 64,
+                height: _poster,
                 child: Artwork(show.cover, color: show.color),
               ),
             ),

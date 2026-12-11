@@ -84,7 +84,6 @@ class _HomeScreenState extends State<HomeScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    feed.addListener(() => setState(() {}));
     Analytics.screen('/', title: 'Home');
     _syncPending();
     _scheduleNotifications();
@@ -359,24 +358,26 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  Widget get _releaseBell => FutureBuilder(
-    future: feed.released,
-    builder: (context, snap) {
-      final unseen = (snap.data ?? const <Map>[])
-          .where((e) => (e['airingAt'] as int) > Settings.releaseSeenAt)
-          .length;
-      return IconButton(
-        tooltip: 'Recent episode releases',
-        onPressed: _showReleases,
-        iconSize: 28,
-        // On the bell itself, not the corner of its 48dp button.
-        icon: Badge(
-          isLabelVisible: unseen > 0,
-          label: Text('$unseen'),
-          child: const Icon(Icons.notifications_none_rounded),
-        ),
-      );
-    },
+  Widget get _releaseBell => _fed(
+    () => FutureBuilder(
+      future: feed.released,
+      builder: (context, snap) {
+        final unseen = (snap.data ?? const <Map>[])
+            .where((e) => (e['airingAt'] as int) > Settings.releaseSeenAt)
+            .length;
+        return IconButton(
+          tooltip: 'Recent episode releases',
+          onPressed: _showReleases,
+          iconSize: 28,
+          // On the bell itself, not the corner of its 48dp button.
+          icon: Badge(
+            isLabelVisible: unseen > 0,
+            label: Text('$unseen'),
+            child: const Icon(Icons.notifications_none_rounded),
+          ),
+        );
+      },
+    ),
   );
 
   Widget get _randomButton => RandomButton(
@@ -458,36 +459,48 @@ class _HomeScreenState extends State<HomeScreen>
     if (!MediaQuery.disableAnimationsOf(context)) _tabIn.forward(from: 0);
   }
 
+  /// What reads [feed], built again on its own as the feed changes, rather than with the navigation and every page.
+  Widget _fed(Widget Function() build) =>
+      ListenableBuilder(listenable: feed, builder: (_, _) => build());
+
   Widget _page(int i) => switch (_pages[i]) {
-    _Page.home => _HomeFeed(
-      feed,
-      actions: [_randomButton, _remoteButton, _downloadsButton, _releaseBell],
-      wordmark: _wordmark,
-      onRefresh: _refresh,
-      onReload: _reloadLists,
-      onSignIn: _signIn,
-      onFind: () => _select(_searchTab),
+    _Page.home => _fed(
+      () => _HomeFeed(
+        feed,
+        actions: [_randomButton, _remoteButton, _downloadsButton, _releaseBell],
+        wordmark: _wordmark,
+        onRefresh: _refresh,
+        onReload: _reloadLists,
+        onSignIn: _signIn,
+        onFind: () => _select(_searchTab),
+      ),
     ),
-    _Page.schedule => ScheduleScreen(
-      schedule: feed.schedule,
-      allSchedule: feed.allSchedule,
-      onRefresh: _refresh,
-      onChanged: _reloadLists,
+    _Page.schedule => _fed(
+      () => ScheduleScreen(
+        schedule: feed.schedule,
+        allSchedule: feed.allSchedule,
+        onRefresh: _refresh,
+        onChanged: _reloadLists,
+      ),
     ),
     _Page.search => const SearchScreen(),
-    _Page.list => MyListScreen(
-      lists: feed.library,
-      onRefresh: _refresh,
-      onChanged: _reloadLists,
-      onSignIn: _signIn,
+    _Page.list => _fed(
+      () => MyListScreen(
+        lists: feed.library,
+        onRefresh: _refresh,
+        onChanged: _reloadLists,
+        onSignIn: _signIn,
+      ),
     ),
-    _Page.me => _MeScreen(
-      feed,
-      onJoinParty: _joinParty,
-      onRefresh: _refresh,
-      onReload: _reloadLists,
-      onSignIn: _signIn,
-      onHome: () => _select(0),
+    _Page.me => _fed(
+      () => _MeScreen(
+        feed,
+        onJoinParty: _joinParty,
+        onRefresh: _refresh,
+        onReload: _reloadLists,
+        onSignIn: _signIn,
+        onHome: () => _select(0),
+      ),
     ),
   };
 
@@ -740,14 +753,16 @@ class _HomeScreenState extends State<HomeScreen>
                 canRequestFocus: false,
                 skipTraversal: true,
                 onKeyEvent: _drawerKey,
-                child: FutureBuilder(
-                  future: feed.viewer,
-                  builder: (context, snap) => _TvDrawer(
-                    open: open,
-                    selected: tab,
-                    focusNodes: _drawer,
-                    avatar: snap.data?['avatar']?['large'] as String?,
-                    onSelect: _tvSelect,
+                child: _fed(
+                  () => FutureBuilder(
+                    future: feed.viewer,
+                    builder: (context, snap) => _TvDrawer(
+                      open: open,
+                      selected: tab,
+                      focusNodes: _drawer,
+                      avatar: snap.data?['avatar']?['large'] as String?,
+                      onSelect: _tvSelect,
+                    ),
                   ),
                 ),
               ),
@@ -972,30 +987,34 @@ class _HomeFeed extends StatelessWidget {
   Widget _feed(BuildContext context) => FutureBuilder(
     future: feed.trending,
     builder: (context, snap) {
-      final offline = snap.hasError && _downloaded.isNotEmpty;
+      final downloaded = snap.hasError ? _downloaded : const <Map>[];
+      final offline = downloaded.isNotEmpty;
       final rows = <Widget>[
         // Offline: go straight to what can play.
         if (offline) ...[
           _OfflineBanner(onRetry: onRefresh),
           _recentlyWatched(),
-          MediaRow('Downloaded', _downloaded, onBack: onReload),
+          MediaRow('Downloaded', downloaded, onBack: onReload),
         ] else
           for (final (section, shown) in Settings.homeSections)
             if (shown && !(isTv && section == HomeSection.featured))
               _section(context, section, snap),
       ];
-      return isTv ? _tv(context, snap, rows) : _phone(context, snap, rows);
+      return isTv
+          ? _tv(context, snap, rows, offline: offline)
+          : _phone(context, snap, rows, offline: offline);
     },
   );
 
   Widget _phone(
     BuildContext context,
     AsyncSnapshot<List> snap,
-    List<Widget> rows,
-  ) {
+    List<Widget> rows, {
+    required bool offline,
+  }) {
     final featured =
         Settings.homeSections.contains((HomeSection.featured, true)) &&
-        !(snap.hasError && _downloaded.isNotEmpty);
+        !offline;
     final page = context;
     return Scaffold(
       floatingActionButtonLocation: const EndFloat(),
@@ -1067,8 +1086,9 @@ class _HomeFeed extends StatelessWidget {
   Widget _tv(
     BuildContext context,
     AsyncSnapshot<List> snap,
-    List<Widget> rows,
-  ) {
+    List<Widget> rows, {
+    required bool offline,
+  }) {
     final height = MediaQuery.sizeOf(context).height;
     // The first row's card takes focus by itself, but the first row in the settings may be one with nothing in it
     // (no new episodes, signed out): then the first card there is gets it, so the remote works from the start.
@@ -1110,7 +1130,7 @@ class _HomeFeed extends StatelessWidget {
                 builder: (context, box) => ListView(
                   padding: EdgeInsets.only(bottom: box.maxHeight),
                   children: [
-                    if (snap.hasError && _downloaded.isEmpty)
+                    if (snap.hasError && !offline)
                       ErrorState(
                         snap.error!,
                         compact: true,

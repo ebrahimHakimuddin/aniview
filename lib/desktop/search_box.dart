@@ -137,13 +137,11 @@ class _Pop extends StatelessWidget {
       duration: const Duration(milliseconds: 140),
       curve: deskEaseOut,
       child: child,
-      builder: (context, t, child) => Opacity(
-        opacity: t,
-        child: Transform.scale(
-          scale: .97 + .03 * t,
-          alignment: Alignment.topCenter,
-          child: child,
-        ),
+      // The scale outside the opacity, as in [Reveal].
+      builder: (context, t, child) => Transform.scale(
+        scale: .97 + .03 * t,
+        alignment: Alignment.topCenter,
+        child: Opacity(opacity: t, child: child),
       ),
     );
   }

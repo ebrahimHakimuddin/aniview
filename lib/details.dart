@@ -295,10 +295,13 @@ class _DetailsScreenState extends State<DetailsScreen> {
   late final relations = _held(
     _ids.then((_) => Tracker.relations(widget.media)),
   );
-  late final cachedSeason = _ids.then(
-    (_) => Downloads.instance.season(widget.media),
+  late final cachedSeason = _held(
+    _ids.then((_) => Downloads.instance.season(widget.media)),
   );
-  bool _dubPicked = Settings.preferDub, expanded = false, aboutFocused = false;
+  bool _dubPicked = Settings.preferDub;
+
+  /// The synopsis shown whole. Kept here, as its box is dropped once it's scrolled away; only the box listens.
+  final _aboutOpen = ValueNotifier(false);
 
   /// Sub or dub as picked, on sites that serve them apart. Jellyfin plays the file with all its audio, picked in the
   /// player, so there it's always the one way (downloads and history are kept under it).
@@ -350,7 +353,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
     _held(_ids.then((_) => Tracker.refreshEntry(media))).then((changed) {
       if (mounted && changed) setState(() {});
     });
-    Filler.of(media).then((kinds) {
+    _held(Filler.of(media)).then((kinds) {
       if (mounted && kinds.isNotEmpty) setState(() => filler = kinds);
     });
   }
@@ -430,6 +433,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
     // Gone before the party's episode could play: nothing holds the room open.
     if (!_partyDone) widget.party?.link.session.leave().ignore();
     picked.dispose();
+    _aboutOpen.dispose();
     scroll.dispose();
     _highlightTimer?.cancel();
     super.dispose();
@@ -446,23 +450,39 @@ class _DetailsScreenState extends State<DetailsScreen> {
     _route = ModalRoute.of(context);
   }
 
-  /// [result], held back while this page animates away: a show opened moments ago (a random pick) is often still
-  /// loading when you go back, and rebuilding its episodes then stutters the back animation. A back gesture that's
-  /// cancelled lets it through.
+  /// [result], held back while this page animates away (including during a predictive-back or iOS swipe-back drag):
+  /// a show opened moments ago is often still loading when you go back, and rebuilding its episodes then stutters the
+  /// back animation. A back gesture that's cancelled lets it through.
   Future<T> _held<T>(Future<T> result) async {
     final value = await result;
-    final animation = _route?.animation;
-    if (animation != null && animation.status == AnimationStatus.reverse) {
+    final route = _route;
+    final animation = route?.animation;
+    if (animation != null &&
+        (animation.status == AnimationStatus.reverse ||
+            route!.popGestureInProgress)) {
       final settled = Completer<void>();
-      void listener(AnimationStatus status) {
-        if (status != AnimationStatus.reverse && !settled.isCompleted) {
+      void check() {
+        if (settled.isCompleted) return;
+        if (!mounted ||
+            (animation.status != AnimationStatus.reverse &&
+                !route!.popGestureInProgress)) {
           settled.complete();
         }
       }
 
-      animation.addStatusListener(listener);
-      await settled.future;
-      animation.removeStatusListener(listener);
+      void onStatus(AnimationStatus _) => check();
+      final gesture = route!.navigator?.userGestureInProgressNotifier;
+      animation.addStatusListener(onStatus);
+      gesture?.addListener(check);
+      try {
+        await settled.future.timeout(
+          const Duration(seconds: 1),
+          onTimeout: () {},
+        );
+      } finally {
+        animation.removeStatusListener(onStatus);
+        gesture?.removeListener(check);
+      }
     }
     return value;
   }
@@ -1255,42 +1275,10 @@ class _DetailsScreenState extends State<DetailsScreen> {
     onPressed: () => openSearch(context, SearchFilters(genres: {genre})),
   );
 
-  /// The synopsis, a few lines until tapped; focusable so a remote can open it too.
-  /// Its outline is drawn around the text as laid out, so it grows with it (an ink highlight kept the size it
-  /// had before the text expanded).
   Widget _about(String description) => Transform.translate(
     // Its padding, so the text starts where the rest of the page does.
     offset: const Offset(-8, 0),
-    child: _aboutBox(description),
-  );
-
-  Widget _aboutBox(String description) => InkWell(
-    borderRadius: BorderRadius.circular(radiusLarge),
-    focusColor: Colors.transparent,
-    onFocusChange: (v) => setState(() => aboutFocused = v),
-    onTap: () => setState(() => expanded = !expanded),
-    child: DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(radiusLarge),
-        color: aboutFocused
-            ? scheme.onSurface.withValues(alpha: .08)
-            : Colors.transparent,
-        border: Border.all(
-          color: aboutFocused ? scheme.onSurface : Colors.transparent,
-          width: 2,
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(8),
-        child: Text(
-          description,
-          maxLines: expanded ? null : 3,
-          overflow: expanded ? null : TextOverflow.ellipsis,
-          style: Theme.of(context).textTheme.bodyMedium
-              ?.copyWith(color: scheme.onSurfaceVariant, height: 1.5),
-        ),
-      ),
-    ),
+    child: _AboutBox(description, open: _aboutOpen),
   );
 
   Widget _related() => Settings.groupSeasons
@@ -1905,6 +1893,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
     Widget? wrongShow,
   }) {
     final pages = plan.pages;
+    final hasFiller = list.any((e) => filler.containsKey(e.number));
     final pageChips = SizedBox(
       height: 40,
       child: ListView.separated(
@@ -1927,7 +1916,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (list.any((episode) => filler.containsKey(episode.number)))
+          if (hasFiller)
             Padding(
               padding: EdgeInsets.only(left: 8, right: side, bottom: 8),
               child: SwitchListTile.adaptive(
@@ -1942,8 +1931,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
                     setState(() => Settings.skipFiller = value),
               ),
             ),
-          if (!isTv &&
-              list.any((episode) => filler.containsKey(episode.number)))
+          if (!isTv && hasFiller)
             Padding(
               padding: const EdgeInsets.only(left: 8, bottom: 8),
               child: TextButton.icon(
@@ -2094,6 +2082,56 @@ class _DetailsScreenState extends State<DetailsScreen> {
       builder: tile,
     );
   }
+}
+
+/// The synopsis, a few lines until tapped; focusable so a remote can open it too.
+/// Its outline is drawn around the text as laid out, so it grows with it (an ink highlight kept the size it
+/// had before the text expanded).
+class _AboutBox extends StatefulWidget {
+  const _AboutBox(this.description, {required this.open});
+
+  final String description;
+  final ValueNotifier<bool> open;
+
+  @override
+  State<_AboutBox> createState() => _AboutBoxState();
+}
+
+class _AboutBoxState extends State<_AboutBox> {
+  bool focused = false;
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+    borderRadius: BorderRadius.circular(radiusLarge),
+    focusColor: Colors.transparent,
+    onFocusChange: (v) => setState(() => focused = v),
+    onTap: () => widget.open.value = !widget.open.value,
+    child: DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(radiusLarge),
+        color: focused
+            ? scheme.onSurface.withValues(alpha: .08)
+            : Colors.transparent,
+        border: Border.all(
+          color: focused ? scheme.onSurface : Colors.transparent,
+          width: 2,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(8),
+        child: ValueListenableBuilder(
+          valueListenable: widget.open,
+          builder: (context, open, _) => Text(
+            widget.description,
+            maxLines: open ? null : 3,
+            overflow: open ? null : TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.bodyMedium
+                ?.copyWith(color: scheme.onSurfaceVariant, height: 1.5),
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
 /// An episode row that hears picks itself: a pick redraws only the rows whose state it changed, not the page or the
@@ -2593,7 +2631,10 @@ class _EpisodeTile extends StatelessWidget {
               onTap: onTap,
               onLongPress: onLongPress,
               semanticLabel: 'Episode ${epNumber(episode.number)}',
-              child: AspectRatio(aspectRatio: 16 / 9, child: _still(context)),
+              child: AspectRatio(
+                aspectRatio: 16 / 9,
+                child: _still(context, Colors.transparent),
+              ),
             ),
             const SizedBox(height: 8),
             title,
@@ -2610,10 +2651,11 @@ class _EpisodeTile extends StatelessWidget {
     }
     final overview = episode.overview;
     final picked = selected;
+    final tint = picked == true
+        ? scheme.primary.withValues(alpha: .12) // the picked posters' tint
+        : Colors.transparent;
     return Material(
-      color: picked == true
-          ? scheme.primary.withValues(alpha: .12) // the picked posters' tint
-          : Colors.transparent,
+      color: tint,
       child: InkWell(
         onTap: onTap,
         onLongPress: onLongPress == null
@@ -2638,7 +2680,7 @@ class _EpisodeTile extends StatelessWidget {
                   borderRadius: BorderRadius.circular(radiusMedium),
                   child: AspectRatio(
                     aspectRatio: 16 / 9,
-                    child: _still(context),
+                    child: _still(context, tint),
                   ),
                 ),
               ),
@@ -2703,13 +2745,20 @@ class _EpisodeTile extends StatelessWidget {
     );
   }
 
-  Widget _still(BuildContext context) {
+  /// The still on a row tinted [behind] over the page.
+  Widget _still(BuildContext context, Color behind) {
     final part = resumedPart;
     return Stack(
       fit: StackFit.expand,
       children: [
-        Opacity(
-          opacity: watched ? .4 : 1,
+        // Dimmed to 40% by the row's own colour over it: an Opacity costs a layer for each watched row on screen.
+        DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(
+            color: watched
+                ? Color.alphaBlend(behind, scheme.surface).withValues(alpha: .6)
+                : null,
+          ),
           child: Artwork(
             episode.thumbnail,
             placeholder: Center(
@@ -2840,13 +2889,14 @@ class _EpisodeRowState extends State<_EpisodeRow> {
   Widget build(BuildContext context) => TvRow(
     child: SizedBox(
       height: _EpisodeRow.width * 9 / 16 + 88,
-      child: ListView.separated(
+      child: ListView.builder(
         controller: controller,
         scrollDirection: Axis.horizontal,
-        // Clipped to the row, with room at the top for a focused still to grow.
-        padding: const EdgeInsets.fromLTRB(tvMargin, 12, tvMargin, 0),
+        // Clipped to the row, with room at the top for a focused still to grow. The last one has its gutter after
+        // it, as they all do.
+        padding: EdgeInsets.fromLTRB(tvMargin, 12, tvMargin - gutter, 0),
         itemCount: widget.count,
-        separatorBuilder: (_, _) => SizedBox(width: gutter),
+        itemExtent: _EpisodeRow.width + gutter,
         itemBuilder: (context, i) => Align(
           alignment: Alignment.topLeft,
           child: widget.itemBuilder(context, i),

@@ -22,10 +22,10 @@ import 'tv.dart';
 // ponytail: switching the navigation mode in Android's settings shows here on the next launch
 bool buttonNavigation = false;
 
-/// How pages move on Android. Flutter's predictive back animates the system's way for a back *gesture*, but falls back
-/// to fading both whole pages for a button press, re-painting every layer of each on every frame: a raster stall on
-/// busy pages like Home and Details. Phones with navigation buttons get the zoom, which snapshots a page into one
-/// image and moves that.
+/// How pages move on Android. [PredictiveBackFullscreenPageTransitionsBuilder] animates the system's way for a back
+/// *gesture*, and falls back to [ZoomPageTransitionsBuilder] (which snapshots a page into one image) for button
+/// presses instead of fading both whole pages live on every frame. Phones with navigation buttons and TVs use zoom
+/// directly.
 PageTransitionsTheme get pageTransitions => PageTransitionsTheme(
   builders: {
     // Desktop pages fade rather than zoom, which is a phone's idiom.
@@ -35,9 +35,9 @@ PageTransitionsTheme get pageTransitions => PageTransitionsTheme(
       TargetPlatform.macOS,
     ])
       platform: const DeskPageTransitions(),
-    TargetPlatform.android: buttonNavigation
+    TargetPlatform.android: buttonNavigation || isTv
         ? const ZoomPageTransitionsBuilder()
-        : const PredictiveBackPageTransitionsBuilder(),
+        : const PredictiveBackFullscreenPageTransitionsBuilder(),
   },
 );
 
@@ -604,7 +604,7 @@ BoxDecoration get keyArtFade {
   );
 }
 
-/// The accent's soft glow, behind the main action and live progress.
+/// The accent's soft glow, behind the main action.
 List<BoxShadow> accentGlow([double alpha = .35, double blur = 24]) => [
   BoxShadow(
     color: scheme.primary.withValues(alpha: alpha),
@@ -652,6 +652,57 @@ class FadeIn extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Rebuilds only when what [value] reads off [listenable] changes, not each time [listenable] says something did: one
+/// pick redraws its own card and not every card that could be picked. [T] is compared by `==`.
+class Watch<T> extends StatefulWidget {
+  const Watch({
+    super.key,
+    required this.listenable,
+    required this.value,
+    required this.builder,
+  });
+
+  final Listenable listenable;
+  final T Function() value;
+  final Widget Function(BuildContext context, T value) builder;
+
+  @override
+  State<Watch<T>> createState() => _WatchState<T>();
+}
+
+class _WatchState<T> extends State<Watch<T>> {
+  late T _built;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.listenable.addListener(_changed);
+  }
+
+  @override
+  void didUpdateWidget(Watch<T> old) {
+    super.didUpdateWidget(old);
+    if (old.listenable != widget.listenable) {
+      old.listenable.removeListener(_changed);
+      widget.listenable.addListener(_changed);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.listenable.removeListener(_changed);
+    super.dispose();
+  }
+
+  void _changed() {
+    if (widget.value() != _built) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      widget.builder(context, _built = widget.value());
 }
 
 /// Picking several things (shows, episodes): how many, Done, All, and what to do with them, with a progress line
@@ -767,15 +818,21 @@ class Picking extends Selection<Object?, Map> {
   static Picking? of(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<PickingProvider>()?.notifier;
 
+  /// As [of], for a caller that listens itself for the picks it shows.
+  static Picking? read(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<PickingProvider>()?.notifier;
+
+  /// [media]'s part in this: whether it's picked, or null when not picking.
+  bool? stateOf(Map media) => active ? has(media) : null;
+
   /// How a card for [media] joins the picking around [context] (a tick on each pick): hold picks it, and a tap
-  /// picks it while picking, else [open]s it. [optOut] when whoever placed the card handles picks itself.
+  /// picks it while picking, else [open]s it.
   static CardPicking join(
     BuildContext context,
     Map media, {
     required VoidCallback open,
-    bool optOut = false,
   }) {
-    final picking = optOut ? null : of(context);
+    final picking = of(context);
     final now = picking?.active == true ? picking : null;
     void toggle() {
       if (picking!.toggle(media)) selectionTick();
@@ -1006,10 +1063,16 @@ Future<T?> pushSettled<T>(BuildContext context, Route<T> route) async {
   final animation = route is ModalRoute<T> ? route.animation : null;
   if (animation != null && !animation.isDismissed) {
     final gone = Completer<void>();
-    animation.addStatusListener((s) {
+    void onStatus(AnimationStatus s) {
       if (s.isDismissed && !gone.isCompleted) gone.complete();
-    });
-    await gone.future.timeout(const Duration(seconds: 1), onTimeout: () {});
+    }
+
+    animation.addStatusListener(onStatus);
+    try {
+      await gone.future.timeout(const Duration(seconds: 1), onTimeout: () {});
+    } finally {
+      animation.removeStatusListener(onStatus);
+    }
   }
   return result;
 }
@@ -1617,9 +1680,10 @@ String mediaMeta(Map media, {int genres = 2}) => [
   ...Show(media).genres.take(genres),
 ].whereType<Object>().join(' · ');
 
+final _htmlTag = RegExp(r'<[^>]*>');
+
 /// A description without AniList's HTML.
-String plainText(String? html) =>
-    (html ?? '').replaceAll(RegExp(r'<[^>]*>'), '').trim();
+String plainText(String? html) => (html ?? '').replaceAll(_htmlTag, '').trim();
 
 Timer? _backdropDelay;
 
@@ -1652,15 +1716,37 @@ class PosterCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final text = Theme.of(context).textTheme;
+    void open() => openDetails(context, media, onBack: onBack);
     // Joins the page's picking, unless whoever placed the card handles picks or holds itself.
-    final joined = Picking.join(
-      context,
-      media,
-      open: () => openDetails(context, media, onBack: onBack),
-      optOut: this.selected != null || onLongPress != null,
+    final picking = selected != null || onLongPress != null
+        ? null
+        : Picking.read(context);
+    if (picking == null) {
+      return _card(context, selected, onTap ?? open, onLongPress);
+    }
+    void toggle() {
+      if (picking.toggle(media)) selectionTick();
+    }
+
+    return Watch(
+      listenable: picking,
+      value: () => picking.stateOf(media),
+      builder: (context, selected) => _card(
+        context,
+        selected,
+        onTap ?? (selected == null ? open : toggle),
+        toggle,
+      ),
     );
-    final selected = this.selected ?? joined.selected;
+  }
+
+  Widget _card(
+    BuildContext context,
+    bool? selected,
+    VoidCallback onTap,
+    VoidCallback? onLongPress,
+  ) {
+    final text = Theme.of(context).textTheme;
     final show = Show(media);
     final progress = show.inList ? show.progress : null;
     final total = show.aired;
@@ -1675,8 +1761,8 @@ class PosterCard extends StatelessWidget {
       autofocus: autofocus,
       glow: hexColor(show.color),
       semanticLabel: [titleOf(media), ?line].join(', '),
-      onTap: onTap ?? joined.onTap,
-      onLongPress: onLongPress ?? joined.onLongPress,
+      onTap: onTap,
+      onLongPress: onLongPress,
       onFocus: () {
         onFocused?.call(media);
         _backdropDelay?.cancel();
@@ -1723,11 +1809,8 @@ class PosterCard extends StatelessWidget {
                   alignment: Alignment.centerLeft,
                   child: FractionallySizedBox(
                     widthFactor: watchedShare(progress, total),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: scheme.primary,
-                        boxShadow: accentGlow(.8, 6),
-                      ),
+                    child: ColoredBox(
+                      color: scheme.primary,
                       child: const SizedBox(height: progressBarHeight),
                     ),
                   ),
@@ -1837,17 +1920,20 @@ class MediaRow extends StatelessWidget {
             // TV: room for the label line under each title.
             height: height + (isTv && subtitles != null ? 20 : 0),
             child: TvRow(
-              child: ListView.separated(
+              child: ListView.builder(
                 scrollDirection: Axis.horizontal,
-                // Clipped to the row, which leaves room around each card for it to grow when focused.
-                padding: EdgeInsets.symmetric(
-                  horizontal: side,
-                  vertical: isTv ? posterWidth * .075 : 0,
+                // Clipped to the row, which leaves room around each card for it to grow when focused. The last card
+                // has its gutter after it, as they all do.
+                padding: EdgeInsets.fromLTRB(
+                  side,
+                  isTv ? posterWidth * .075 : 0,
+                  side - gutter,
+                  isTv ? posterWidth * .075 : 0,
                 ),
                 itemCount: count,
-                separatorBuilder: (_, _) => SizedBox(width: gutter),
-                itemBuilder: (context, i) => SizedBox(
-                  width: posterWidth,
+                itemExtent: posterWidth + gutter,
+                itemBuilder: (context, i) => Padding(
+                  padding: EdgeInsets.only(right: gutter),
                   child: FadeIn(
                     index: i,
                     child: i == items.length

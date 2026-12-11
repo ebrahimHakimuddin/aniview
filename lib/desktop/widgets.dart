@@ -286,13 +286,11 @@ class DeskPoster extends StatelessWidget {
   @override
   Widget build(BuildContext context) => onToggle != null || !Tracker.signedIn
       ? _build(context, selected, onToggle)
-      : ListenableBuilder(
+      : Watch(
           listenable: deskPicks,
-          builder: (context, _) => _build(
-            context,
-            deskPicks.active ? deskPicks.has(media) : null,
-            () => deskPicks.toggle(media),
-          ),
+          value: () => deskPicks.active ? deskPicks.has(media) : null,
+          builder: (context, selected) =>
+              _build(context, selected, () => deskPicks.toggle(media)),
         );
 
   Widget _build(BuildContext context, bool? selected, VoidCallback? onToggle) {
@@ -562,7 +560,7 @@ class DeskRow extends StatelessWidget {
   );
 }
 
-const _rowBleed = 6.0;
+const _rowBleed = 6.0, _rowGap = 20.0;
 
 /// The header and arrowed list under a row's title; [itemBuilder] draws each of [count] items [itemWidth] wide.
 class _RowFrame extends StatelessWidget {
@@ -633,17 +631,20 @@ class _RowFrame extends StatelessWidget {
           height: height + 2 * _rowBleed,
           child: ScrollArrows(
             arrowTop: arrowTop + _rowBleed,
-            builder: (controller) => ListView.separated(
+            builder: (controller) => ListView.builder(
               controller: controller,
               scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(
-                horizontal: deskMargin,
-                vertical: _rowBleed,
+              // The last card has its gap after it, as they all do.
+              padding: const EdgeInsets.fromLTRB(
+                deskMargin,
+                _rowBleed,
+                deskMargin - _rowGap,
+                _rowBleed,
               ),
               itemCount: count,
-              separatorBuilder: (_, _) => const SizedBox(width: 20),
-              itemBuilder: (context, i) => SizedBox(
-                width: itemWidth,
+              itemExtent: itemWidth + _rowGap,
+              itemBuilder: (context, i) => Padding(
+                padding: const EdgeInsets.only(right: _rowGap),
                 // The first screenful arrives one after another; the rest are simply there when scrolled to.
                 child: i < 10
                     ? Reveal(index: i, child: itemBuilder(context, i))
@@ -908,7 +909,14 @@ class _DeskHeroState extends State<DeskHero> {
   void initState() {
     super.initState();
     _turn = Timer.periodic(const Duration(seconds: 8), (_) {
-      if (!hovered && mounted && widget.items.length > 1) _go(page + 1);
+      // Not while it's out of sight, in another place or under a page that covers it: its tickers are off there. Not
+      // asked of ModalRoute, which would rebuild the banner for every page opened over it.
+      if (!hovered &&
+          mounted &&
+          widget.items.length > 1 &&
+          TickerMode.getValuesNotifier(context).value.enabled) {
+        _go(page + 1);
+      }
     });
   }
 

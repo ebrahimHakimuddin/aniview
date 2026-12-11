@@ -113,9 +113,37 @@ class _DeskShellState extends State<DeskShell> {
 
   NavigatorState? get _nav => _keys[section]!.currentState;
 
+  /// Each visited place's stack of pages, the same widget from one build of the shell to the next: a Navigator given
+  /// anew rebuilds every page open in it. One is made again when its place is switched to (so what changed elsewhere
+  /// shows), and all of them when every page has to change: the theme, or who is signed in.
+  final _navigators = <DeskSection, Widget>{};
+  ColorScheme? _colors;
+  ListProvider? _account = Tracker.account;
+
+  /// The places' first pages follow the feed themselves. What's opened over the one you're in (a show, a "See all")
+  /// is rebuilt from here, as a show changed there says so by reloading the feed; the hidden ones are when switched to.
+  void _feedChanged() {
+    final account = Tracker.account;
+    if (account == _account && !(_nav?.canPop() ?? false)) return;
+    setState(() {
+      account == _account ? _navigators.remove(section) : _navigators.clear();
+      _account = account;
+    });
+  }
+
+  @override
+  void didUpdateWidget(DeskShell old) {
+    super.didUpdateWidget(old);
+    if (old.feed == widget.feed) return;
+    old.feed.removeListener(_feedChanged);
+    widget.feed.addListener(_feedChanged);
+    _navigators.clear();
+  }
+
   @override
   void initState() {
     super.initState();
+    widget.feed.addListener(_feedChanged);
     onDesktopFind = () => _fieldFocus.requestFocus();
     desktopBack = _back;
     onDesktopSearch = _openSearch;
@@ -129,6 +157,7 @@ class _DeskShellState extends State<DeskShell> {
     desktopBack = null;
     onDesktopSearch = null;
     deskPageContext = null;
+    widget.feed.removeListener(_feedChanged);
     _search.dispose();
     _stacks.dispose();
     _field.dispose();
@@ -171,6 +200,7 @@ class _DeskShellState extends State<DeskShell> {
       if (section != DeskSection.search) _before = section;
       section = to;
       _visited.add(to);
+      _navigators.remove(to);
     });
     _retitle();
   }
@@ -190,35 +220,63 @@ class _DeskShellState extends State<DeskShell> {
     }
   }
 
+  /// The pages that show the feed, or shows whose place on your list it tells of, follow it themselves.
   Widget _page(DeskSection s) => switch (s) {
-    DeskSection.home => DeskHome(
-      widget.feed,
-      onRefresh: widget.onRefresh,
-      onReload: widget.onReload,
-      onSignIn: widget.onSignIn,
+    DeskSection.home => _fed(
+      () => DeskHome(
+        widget.feed,
+        onRefresh: widget.onRefresh,
+        onReload: widget.onReload,
+        onSignIn: widget.onSignIn,
+      ),
     ),
-    DeskSection.schedule => DeskSchedule(
-      widget.feed,
-      onRefresh: widget.onRefresh,
-      onReload: widget.onReload,
+    DeskSection.schedule => _fed(
+      () => DeskSchedule(
+        widget.feed,
+        onRefresh: widget.onRefresh,
+        onReload: widget.onReload,
+      ),
     ),
-    DeskSection.list => DeskMyList(
-      widget.feed,
-      onReload: widget.onReload,
-      onSignIn: widget.onSignIn,
+    DeskSection.list => _fed(
+      () => DeskMyList(
+        widget.feed,
+        onReload: widget.onReload,
+        onSignIn: widget.onSignIn,
+      ),
     ),
     DeskSection.downloads => DeskDownloads(
       onBrowse: () => _select(DeskSection.home),
     ),
     DeskSection.settings => const SettingsScreen(),
-    DeskSection.search => DeskSearch(_search, onReload: widget.onReload),
+    DeskSection.search => _fed(
+      () => DeskSearch(_search, onReload: widget.onReload),
+    ),
   };
+
+  Widget _fed(Widget Function() build) =>
+      ListenableBuilder(listenable: widget.feed, builder: (_, _) => build());
+
+  Widget _navigator(DeskSection s) => _navigators.putIfAbsent(
+    s,
+    () => Navigator(
+      key: _keys[s],
+      observers: [_observers[s]!],
+      onGenerateRoute: (_) => PageRouteBuilder(
+        pageBuilder: (_, _, _) => Material(child: _page(s)),
+        transitionDuration: Duration.zero,
+      ),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
     Theme.of(
       context,
     ); // Rebuild the sidebar logo and shared colors with the theme.
+    if (_colors != scheme) {
+      _colors = scheme;
+      _navigators.clear();
+    }
     final compact = MediaQuery.sizeOf(context).width < 1000;
     return Scaffold(
       // Over the page's foot while shows are picked (Home's rows, Search).
@@ -243,13 +301,15 @@ class _DeskShellState extends State<DeskShell> {
                     name: 'profile',
                     arguments: 'Profile',
                   ),
-                  builder: (_) => DeskProfile(
-                    widget.feed,
-                    onRefresh: widget.onRefresh,
-                    onSignedOut: () {
-                      _nav?.popUntil((r) => r.isFirst);
-                      widget.onRefresh();
-                    },
+                  builder: (_) => _fed(
+                    () => DeskProfile(
+                      widget.feed,
+                      onRefresh: widget.onRefresh,
+                      onSignedOut: () {
+                        _nav?.popUntil((r) => r.isFirst);
+                        widget.onRefresh();
+                      },
+                    ),
                   ),
                 ),
               );
@@ -288,15 +348,7 @@ class _DeskShellState extends State<DeskShell> {
                           child: TickerMode(
                             enabled: s == section,
                             child: _visited.contains(s)
-                                ? Navigator(
-                                    key: _keys[s],
-                                    observers: [_observers[s]!],
-                                    onGenerateRoute: (_) => PageRouteBuilder(
-                                      pageBuilder: (_, _, _) =>
-                                          Material(child: _page(s)),
-                                      transitionDuration: Duration.zero,
-                                    ),
-                                  )
+                                ? _navigator(s)
                                 : const SizedBox(),
                           ),
                         ),
@@ -404,6 +456,7 @@ class _Sidebar extends StatelessWidget {
                           ? 'assets/icon/aniview_wordmark_light.png'
                           : 'assets/icon/aniview_wordmark.png',
                       width: 132,
+                      cacheWidth: 396,
                     ),
             ),
           ),
@@ -510,68 +563,71 @@ class _Account extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final text = Theme.of(context).textTheme;
-    return FutureBuilder(
-      future: feed.viewer,
-      builder: (context, snap) {
-        final me = snap.data;
-        final avatar = me?['avatar']?['large'] as String?;
-        final name = me?['name'] as String?;
-        final face = CircleAvatar(
-          radius: 16,
-          backgroundColor: scheme.surfaceContainerHigh,
-          foregroundImage: avatar == null ? null : NetworkImage(avatar),
-          child: Icon(
-            Icons.person_rounded,
-            size: 18,
-            color: scheme.onSurfaceVariant,
-          ),
-        );
-        return Hover(
-          onTap: Tracker.signedIn ? onProfile : onSignIn,
-          builder: (context, hovered) => AnimatedContainer(
-            duration: motionMs(context, 120),
-            height: 52,
-            padding: EdgeInsets.symmetric(horizontal: compact ? 0 : 10),
-            alignment: compact ? Alignment.center : Alignment.centerLeft,
-            decoration: BoxDecoration(
-              color: hovered
-                  ? scheme.onSurface.withValues(alpha: .07)
-                  : Colors.transparent,
-              borderRadius: BorderRadius.circular(buttonRadius),
+    return ListenableBuilder(
+      listenable: feed,
+      builder: (context, _) => FutureBuilder(
+        future: feed.viewer,
+        builder: (context, snap) {
+          final me = snap.data;
+          final avatar = me?['avatar']?['large'] as String?;
+          final name = me?['name'] as String?;
+          final face = CircleAvatar(
+            radius: 16,
+            backgroundColor: scheme.surfaceContainerHigh,
+            foregroundImage: avatar == null ? null : NetworkImage(avatar),
+            child: Icon(
+              Icons.person_rounded,
+              size: 18,
+              color: scheme.onSurfaceVariant,
             ),
-            child: compact
-                ? face
-                : Row(
-                    children: [
-                      face,
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              name ?? 'Not signed in',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: text.labelLarge,
-                            ),
-                            Text(
-                              Tracker.signedIn
-                                  ? Tracker.account!.name
-                                  : 'Sign in',
-                              style: text.bodySmall?.copyWith(
-                                color: scheme.onSurfaceVariant,
+          );
+          return Hover(
+            onTap: Tracker.signedIn ? onProfile : onSignIn,
+            builder: (context, hovered) => AnimatedContainer(
+              duration: motionMs(context, 120),
+              height: 52,
+              padding: EdgeInsets.symmetric(horizontal: compact ? 0 : 10),
+              alignment: compact ? Alignment.center : Alignment.centerLeft,
+              decoration: BoxDecoration(
+                color: hovered
+                    ? scheme.onSurface.withValues(alpha: .07)
+                    : Colors.transparent,
+                borderRadius: BorderRadius.circular(buttonRadius),
+              ),
+              child: compact
+                  ? face
+                  : Row(
+                      children: [
+                        face,
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                name ?? 'Not signed in',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: text.labelLarge,
                               ),
-                            ),
-                          ],
+                              Text(
+                                Tracker.signedIn
+                                    ? Tracker.account!.name
+                                    : 'Sign in',
+                                style: text.bodySmall?.copyWith(
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
-          ),
-        );
-      },
+                      ],
+                    ),
+            ),
+          );
+        },
+      ),
     );
   }
 }

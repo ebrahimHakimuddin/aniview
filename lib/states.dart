@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart' show Ticker, TickerCallback;
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
@@ -133,6 +134,32 @@ void _snack(
     ),
   );
 
+/// The one pulse every [Skeleton] on screen fades with, running only while one needs it ([hold], [release]). It ticks by
+/// itself, not for any one widget, so each skeleton asks for it only while its own [TickerMode] lets it animate.
+class _Pulse implements TickerProvider {
+  _Pulse._();
+
+  static final instance = _Pulse._();
+
+  late final _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  );
+  late final opacity = Tween(begin: .45, end: 1.0).animate(_controller);
+  int _holders = 0;
+
+  @override
+  Ticker createTicker(TickerCallback onTick) => Ticker(onTick);
+
+  void hold() {
+    if (_holders++ == 0) _controller.repeat(reverse: true);
+  }
+
+  void release() {
+    if (--_holders == 0) _controller.stop();
+  }
+}
+
 /// A placeholder block that pulses gently while content loads.
 class Skeleton extends StatefulWidget {
   const Skeleton({
@@ -149,26 +176,27 @@ class Skeleton extends StatefulWidget {
   State<Skeleton> createState() => _SkeletonState();
 }
 
-class _SkeletonState extends State<Skeleton>
-    with SingleTickerProviderStateMixin {
-  late final _controller = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 900),
-  );
+class _SkeletonState extends State<Skeleton> {
+  bool _pulsing = false;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (MediaQuery.disableAnimationsOf(context)) {
-      _controller.stop();
-    } else if (!_controller.isAnimating) {
-      _controller.repeat(reverse: true);
-    }
+    _pulse(
+      TickerMode.valuesOf(context).enabled &&
+          !MediaQuery.disableAnimationsOf(context),
+    );
+  }
+
+  void _pulse(bool on) {
+    if (on == _pulsing) return;
+    _pulsing = on;
+    on ? _Pulse.instance.hold() : _Pulse.instance.release();
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    _pulse(false);
     super.dispose();
   }
 
@@ -177,7 +205,7 @@ class _SkeletonState extends State<Skeleton>
     // Still, with animations turned off in the system settings.
     opacity: MediaQuery.disableAnimationsOf(context)
         ? const AlwaysStoppedAnimation(.7)
-        : Tween(begin: .45, end: 1.0).animate(_controller),
+        : _Pulse.instance.opacity,
     child: Container(
       width: widget.width,
       height: widget.height,

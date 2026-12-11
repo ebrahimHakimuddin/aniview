@@ -320,13 +320,9 @@ class ThreadScreen extends StatefulWidget {
 
 class _ThreadScreenState extends State<ThreadScreen> {
   final comments = <Map>[];
-  final input = TextEditingController();
   int page = 0;
-  bool more = true, loading = false, sending = false;
+  bool more = true, loading = false;
   Object? error;
-
-  /// Why the last post failed, shown under the comment field.
-  String? postError;
 
   /// The comment being replied to; null posts to the thread.
   Map? replyTo;
@@ -346,12 +342,6 @@ class _ThreadScreenState extends State<ThreadScreen> {
       }, onError: (_) {});
     }
     _load();
-  }
-
-  @override
-  void dispose() {
-    input.dispose();
-    super.dispose();
   }
 
   Future<void> _load() async {
@@ -375,38 +365,15 @@ class _ThreadScreenState extends State<ThreadScreen> {
     }
   }
 
-  Future<void> _send() async {
-    final text = input.text.trim();
-    if (text.isEmpty || sending) return;
-    setState(() {
-      sending = true;
-      postError = null;
-    });
-    try {
-      final posted = await AniList.postComment(
-        id,
-        text,
-        parent: replyTo?['id'] as int?,
-      );
-      if (!mounted) return;
-      // Shown where you'll see it: under its comment, or at the top.
-      setState(() {
-        if (replyTo case final parent?) {
-          (parent['childComments'] ??= []).add(posted);
-        } else {
-          comments.insert(0, posted);
-        }
-        replyTo = null;
-        input.clear();
-      });
-      FocusScope.of(context).unfocus();
-      showSuccess(context, 'Comment posted');
-    } catch (e) {
-      if (mounted) setState(() => postError = friendlyError(e));
-    } finally {
-      if (mounted) setState(() => sending = false);
+  /// Shows what was [posted] where you'll see it: under its comment, or at the top.
+  void _posted(Map posted) => setState(() {
+    if (replyTo case final parent?) {
+      (parent['childComments'] ??= []).add(posted);
+    } else {
+      comments.insert(0, posted);
     }
-  }
+    replyTo = null;
+  });
 
   Future<void> _like(Map comment) async {
     try {
@@ -449,7 +416,13 @@ class _ThreadScreenState extends State<ThreadScreen> {
                   : _footer(),
             ),
           ),
-          if (signedIn) _composer(),
+          if (signedIn)
+            _Composer(
+              thread: id,
+              replyTo: replyTo,
+              onCancelReply: () => setState(() => replyTo = null),
+              onPosted: _posted,
+            ),
         ],
       ),
     );
@@ -584,8 +557,69 @@ class _ThreadScreenState extends State<ThreadScreen> {
       ),
     );
   }
+}
 
-  Widget _composer() => Material(
+/// The comment field at the foot of a thread. What's typed in it, and how posting it goes, is its own: typing doesn't
+/// rebuild the comments above.
+class _Composer extends StatefulWidget {
+  const _Composer({
+    required this.thread,
+    required this.replyTo,
+    required this.onCancelReply,
+    required this.onPosted,
+  });
+
+  final int thread;
+
+  /// The comment being replied to; null posts to the thread.
+  final Map? replyTo;
+  final VoidCallback onCancelReply;
+  final ValueChanged<Map> onPosted;
+
+  @override
+  State<_Composer> createState() => _ComposerState();
+}
+
+class _ComposerState extends State<_Composer> {
+  final input = TextEditingController();
+  bool sending = false;
+
+  /// Why the last post failed, shown under the comment field.
+  String? postError;
+
+  @override
+  void dispose() {
+    input.dispose();
+    super.dispose();
+  }
+
+  Future<void> _send() async {
+    final text = input.text.trim();
+    if (text.isEmpty || sending) return;
+    setState(() {
+      sending = true;
+      postError = null;
+    });
+    try {
+      final posted = await AniList.postComment(
+        widget.thread,
+        text,
+        parent: widget.replyTo?['id'] as int?,
+      );
+      if (!mounted) return;
+      widget.onPosted(posted);
+      setState(input.clear);
+      FocusScope.of(context).unfocus();
+      showSuccess(context, 'Comment posted');
+    } catch (e) {
+      if (mounted) setState(() => postError = friendlyError(e));
+    } finally {
+      if (mounted) setState(() => sending = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Material(
     color: scheme.surfaceContainer,
     child: SafeArea(
       top: false,
@@ -594,7 +628,7 @@ class _ThreadScreenState extends State<ThreadScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (replyTo case final parent?)
+            if (widget.replyTo case final parent?)
               Row(
                 children: [
                   Expanded(
@@ -605,7 +639,7 @@ class _ThreadScreenState extends State<ThreadScreen> {
                   ),
                   IconButton(
                     tooltip: 'Cancel reply',
-                    onPressed: () => setState(() => replyTo = null),
+                    onPressed: widget.onCancelReply,
                     icon: const Icon(Icons.close_rounded, size: 18),
                   ),
                 ],
@@ -620,7 +654,7 @@ class _ThreadScreenState extends State<ThreadScreen> {
                     textCapitalization: TextCapitalization.sentences,
                     onChanged: (_) => setState(() => postError = null),
                     decoration: InputDecoration(
-                      hintText: replyTo == null
+                      hintText: widget.replyTo == null
                           ? 'Add a comment'
                           : 'Write a reply',
                       errorText: postError,
@@ -668,57 +702,96 @@ class _CommentTextState extends State<CommentText> {
 
   static final _spoiler = RegExp(r'~!([\s\S]*?)!~');
 
+  static final _break = RegExp(r'<br\s*/?>', caseSensitive: false);
+  static final _tag = RegExp(r'<[^>]*>');
+  static final _image = RegExp(r'img\d*%?\s*\(([^)]*)\)', caseSensitive: false);
+  static final _video = RegExp(
+    r'(webm|youtube|video)\s*\(([^)]*)\)',
+    caseSensitive: false,
+  );
+  static final _link = RegExp(r'\[([^\]]*)\]\([^)]*\)');
+  static final _marks = RegExp(r'~~~|\*\*|__|~~');
+  static final _blankLines = RegExp(r'\n{3,}');
+
   /// [source] with its markup reduced to plain text.
   static String clean(String source) => source
-      .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
-      .replaceAll(RegExp(r'<[^>]*>'), '')
-      .replaceAll(
-        RegExp(r'img\d*%?\s*\(([^)]*)\)', caseSensitive: false),
-        '[image]',
-      )
-      .replaceAll(
-        RegExp(r'(webm|youtube|video)\s*\(([^)]*)\)', caseSensitive: false),
-        '[video]',
-      )
-      .replaceAllMapped(RegExp(r'\[([^\]]*)\]\([^)]*\)'), (m) => m[1]!)
-      .replaceAll(RegExp(r'~~~|\*\*|__|~~'), '')
+      .replaceAll(_break, '\n')
+      .replaceAll(_tag, '')
+      .replaceAll(_image, '[image]')
+      .replaceAll(_video, '[video]')
+      .replaceAllMapped(_link, (m) => m[1]!)
+      .replaceAll(_marks, '')
       .replaceAll('&amp;', '&')
       .replaceAll('&lt;', '<')
       .replaceAll('&gt;', '>')
       .replaceAll('&quot;', '"')
       .replaceAll('&#039;', "'")
-      .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+      .replaceAll(_blankLines, '\n\n')
       .trim();
+
+  /// The source's text, cleaned once, in order; [hidden] is a spoiler.
+  late List<({String text, bool hidden})> _parts = _parse();
+
+  /// [_parts] as shown; null once the source, the theme or [revealed] has changed.
+  TextSpan? _shown;
+
+  List<({String text, bool hidden})> _parse() {
+    final source = widget.source;
+    final parts = <({String text, bool hidden})>[];
+    var at = 0;
+    for (final m in _spoiler.allMatches(source)) {
+      parts
+        ..add((text: clean(source.substring(at, m.start)), hidden: false))
+        ..add((text: clean(m[1]!), hidden: true));
+      at = m.end;
+    }
+    return parts..add((text: clean(source.substring(at)), hidden: false));
+  }
+
+  TextSpan _spans() => TextSpan(
+    children: [
+      for (final (:text, :hidden) in _parts)
+        hidden
+            ? TextSpan(
+                text: revealed ? text : ' Spoiler · tap to show ',
+                style: TextStyle(
+                  backgroundColor: scheme.surfaceContainerHighest,
+                  color: revealed ? null : scheme.onSurfaceVariant,
+                  fontStyle: revealed ? null : FontStyle.italic,
+                ),
+              )
+            : TextSpan(text: text),
+    ],
+  );
+
+  @override
+  void didUpdateWidget(CommentText old) {
+    super.didUpdateWidget(old);
+    if (old.source == widget.source) return;
+    _parts = _parse();
+    _shown = null;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _shown = null; // the theme's colours are in it
+  }
 
   @override
   Widget build(BuildContext context) {
-    final style = Theme.of(context).textTheme.bodyMedium;
-    final source = widget.source;
-    final spoilers = _spoiler.hasMatch(source);
-    final spans = <InlineSpan>[];
-    var at = 0;
-    for (final m in _spoiler.allMatches(source)) {
-      spans.add(TextSpan(text: clean(source.substring(at, m.start))));
-      final hidden = clean(m[1]!);
-      spans.add(
-        TextSpan(
-          text: revealed ? hidden : ' Spoiler · tap to show ',
-          style: TextStyle(
-            backgroundColor: scheme.surfaceContainerHighest,
-            color: revealed ? null : scheme.onSurfaceVariant,
-            fontStyle: revealed ? null : FontStyle.italic,
-          ),
-        ),
-      );
-      at = m.end;
-    }
-    spans.add(TextSpan(text: clean(source.substring(at))));
-    final body = Text.rich(TextSpan(children: spans), style: style);
-    return !spoilers || revealed
+    final body = Text.rich(
+      _shown ??= _spans(),
+      style: Theme.of(context).textTheme.bodyMedium,
+    );
+    return revealed || !_parts.any((p) => p.hidden)
         ? body
         : InkWell(
             borderRadius: BorderRadius.circular(radiusSmall),
-            onTap: () => setState(() => revealed = true),
+            onTap: () => setState(() {
+              revealed = true;
+              _shown = null;
+            }),
             child: body,
           );
   }
