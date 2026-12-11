@@ -22,6 +22,16 @@ import 'stream_address.dart';
 import 'subtitles.dart';
 import 'platform.dart';
 
+final _unsafeInFolder = RegExp(r'[\\/:*?"<>|\x00-\x1f]'),
+    _unsafeInFile = RegExp(r'[\\/:*?"<>|]'),
+    _trailingDots = RegExp(r'[. ]+$');
+
+// Built once: a playlist has a line per segment.
+final _uriAttr = RegExp(r'URI="([^"]+)"'),
+    _bandwidth = RegExp(r'BANDWIDTH=(\d+)'),
+    _resolution = RegExp(r'RESOLUTION=\d+x(\d+)'),
+    _labelHeight = RegExp(r'\b(\d{3,4})p\b');
+
 enum DownloadExport { private, customFolder, gallery }
 
 DownloadExport downloadExport(bool enabled, String folder) => !enabled
@@ -74,8 +84,8 @@ class Download {
   String get relativeFolder => storagePath ?? id;
   String get exportFolder {
     final title = titleOf(media)
-        .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '')
-        .replaceAll(RegExp(r'[. ]+$'), '')
+        .replaceAll(_unsafeInFolder, '')
+        .replaceAll(_trailingDots, '')
         .trim();
     return '${title.isEmpty ? "Anime" : title}/Episode ${epNumber(number)}-${dub ? "dub" : "sub"}';
   }
@@ -101,7 +111,7 @@ class Download {
   /// "Title - Episode 3 (Dub)", safe as a file name.
   String get name =>
       '${titleOf(media)} - Episode ${epNumber(number)}${dub ? ' (Dub)' : ''}'
-          .replaceAll(RegExp(r'[\\/:*?"<>|]'), '');
+          .replaceAll(_unsafeInFile, '');
 
   /// What this download's own video may be called in its folder; any other there is the user's.
   Set<String> get videoNames => {?video, '$name.mp4', '$name.mkv'};
@@ -246,6 +256,10 @@ class DownloadQueue {
   Download? entry(Map media, num number, bool dub) =>
       (items as _IndexedDownloads).entry(media, number, dub);
 
+  /// The finished download of this episode, in either audio when [dub] is null.
+  Download? finished(Map media, num number, bool? dub) =>
+      (items as _IndexedDownloads).finished(media, number, dub);
+
   /// Queues [episodes], skipping ones already queued or saved and retrying failed ones.
   void enqueue(
     Map media,
@@ -328,10 +342,66 @@ class _IndexedDownloads extends ListBase<Download> {
   final _list = <Download>[];
   Map<(Object?, num, bool), Download>? _byEpisode;
 
+  /// Every download of an episode with its place in the list, whatever its audio or status.
+  Map<(Object, num), List<(int, Download)>>? _ofEpisode;
+
+  /// The shows indexed without both ids, and what they had: [Tracker.resolveIds] fills those in later, in the same
+  /// map.
+  final _unresolved = <(Map media, Object? id, Object? mal)>[];
+
+  void _changed() {
+    _byEpisode = null;
+    _ofEpisode = null;
+  }
+
+  /// Drops the indexes when a show in them has been given an id since.
+  void _checkIds() {
+    if (_unresolved.any((s) => s.$1['id'] != s.$2 || s.$1['idMal'] != s.$3)) {
+      _changed();
+    }
+    if (_byEpisode != null || _ofEpisode != null) return;
+    _unresolved
+      ..clear()
+      ..addAll([
+        for (final d in _list)
+          if (d.media['id'] is! int || d.media['idMal'] == null)
+            (d.media, d.media['id'], d.media['idMal']),
+      ]);
+  }
+
+  /// The first finished download of this episode in list order, in either audio when [dub] is null. A download's
+  /// status changes without the list changing, so it's read now, not indexed.
+  Download? finished(Map media, num number, bool? dub) {
+    _checkIds();
+    if (_ofEpisode == null) {
+      final all = _ofEpisode = {};
+      for (final (i, d) in _list.indexed) {
+        for (final id in _idsOf(d.media)) {
+          (all[(id, d.number)] ??= []).add((i, d));
+        }
+      }
+    }
+    (int, Download)? first;
+    for (final id in _idsOf(media)) {
+      for (final (i, d)
+          in _ofEpisode![(id, number)] ?? const <(int, Download)>[]) {
+        if (first != null && first.$1 <= i) break;
+        if (d.status == DownloadStatus.done &&
+            (dub == null || d.dub == dub || d.ownFile) &&
+            Show(d.media).sameAs(media)) {
+          first = (i, d);
+          break;
+        }
+      }
+    }
+    return first?.$2;
+  }
+
   /// The first download of this episode and audio, as a scan in list order finds it.
   /// A show is known by its AniList id and its MyAnimeList id: one opened from a MyAnimeList list may not have the
   /// first yet.
   Download? entry(Map media, num number, bool dub) {
+    _checkIds();
     final known = _byEpisode ??= {
       for (final d in _list.reversed)
         for (final audio in d.ownFile ? const [false, true] : [d.dub])
@@ -354,7 +424,7 @@ class _IndexedDownloads extends ListBase<Download> {
   @override
   set length(int length) {
     _list.length = length;
-    _byEpisode = null;
+    _changed();
   }
 
   @override
@@ -363,19 +433,19 @@ class _IndexedDownloads extends ListBase<Download> {
   @override
   void operator []=(int index, Download value) {
     _list[index] = value;
-    _byEpisode = null;
+    _changed();
   }
 
   @override
   void add(Download element) {
     _list.add(element);
-    _byEpisode = null;
+    _changed();
   }
 
   @override
   void addAll(Iterable<Download> iterable) {
     _list.addAll(iterable);
-    _byEpisode = null;
+    _changed();
   }
 }
 
@@ -516,7 +586,7 @@ class Downloads extends ChangeNotifier {
     await root.create(recursive: true);
     final store = DownloadStore(root);
     final saved = await store.read();
-    await store.write(jsonEncode([for (final d in saved) d.toJson()]));
+    await store.write(await _encodeIndex(saved));
     await Settings.setDesktopDownloadFolder(parent ?? '');
     _root = root;
     _store = store;
@@ -613,15 +683,8 @@ class Downloads extends ChangeNotifier {
       items.fold(0, (sum, d) => d.file == null ? sum + d.bytes : sum);
 
   /// A finished download of this episode; any audio when [dub] is null.
-  Download? find(Map media, num number, {bool? dub}) => items
-      .where(
-        (d) =>
-            Show(d.media).sameAs(media) &&
-            d.number == number &&
-            d.status == DownloadStatus.done &&
-            (dub == null || d.dub == dub || d.ownFile),
-      )
-      .firstOrNull;
+  Download? find(Map media, num number, {bool? dub}) =>
+      _queue.finished(media, number, dub);
 
   /// The download that plays episode [number], whether or not its site can be reached: one in the chosen audio, else
   /// in the other.
@@ -958,8 +1021,8 @@ class Downloads extends ChangeNotifier {
   Future<void> _saveAfterDelete() async {
     Object? error;
     for (var attempt = 0; attempt < 2; attempt++) {
-      final json = jsonEncode([for (final d in items) d.toJson()]);
-      final write = _saving.then((_) => _store.write(json));
+      final json = _encodeIndex(items);
+      final write = _saving.then((_) async => _store.write(await json));
       _saving = write.catchError((Object _) {});
       try {
         await write;
@@ -1045,10 +1108,10 @@ class Downloads extends ChangeNotifier {
     notifyListeners();
     _notifyProgress();
     if (!save || storageError != null || _moving) return;
-    final json = jsonEncode([for (final d in items) d.toJson()]);
+    final json = _encodeIndex(items);
     _saving = _saving.then((_) async {
       try {
-        await _store.write(json);
+        await _store.write(await json);
       } catch (e) {
         // Storage found unavailable meanwhile stays the error shown.
         if (storageError == null || _indexWriteFailed) {
@@ -1302,7 +1365,7 @@ class Downloads extends ChangeNotifier {
           .where(
             (l) => l.startsWith('#EXT-X-MEDIA:') && l.contains('TYPE=AUDIO'),
           )
-          .map((l) => (l, RegExp(r'URI="([^"]+)"').firstMatch(l)?[1]))
+          .map((l) => (l, _uriAttr.firstMatch(l)?[1]))
           .where((a) => a.$2 != null)
           .firstOrNull;
       playlist = await fetch('$variant', headers: stream.headers);
@@ -1318,7 +1381,7 @@ class Downloads extends ChangeNotifier {
         (videoLocal, audioLocal) = (local, audioPlaylist);
         master = [
           '#EXTM3U',
-          line.replaceFirst(RegExp(r'URI="[^"]+"'), 'URI="audio.m3u8"'),
+          line.replaceFirst(_uriAttr, 'URI="audio.m3u8"'),
           inf,
           'video.m3u8',
         ].join('\n');
@@ -1335,7 +1398,8 @@ class Downloads extends ChangeNotifier {
           final MapEntry(key: name, value: remote) = queue.current;
           if (_queue.cancelled) throw _Cancelled();
           final file = File('${dir.path}/$name');
-          if (!await file.exists()) {
+          // Not flushed, which would cost a disk sync per segment: one a power cut left empty is fetched again.
+          if (!await file.exists() || await file.length() == 0) {
             // A key the site's player works out itself (AnimeStream's wrapped key.bin) is saved as it unwraps.
             final bytes = name.endsWith('.bin') && stream.key != null
                 ? stream.key!
@@ -1343,7 +1407,6 @@ class Downloads extends ChangeNotifier {
             final part = File('${file.path}.part');
             await part.writeAsBytes(
               name.endsWith('.ts') ? stripToTs(bytes) : bytes,
-              flush: true,
             );
             await part.rename(
               file.path,
@@ -1414,6 +1477,15 @@ class Downloads extends ChangeNotifier {
       return 'Downloaded · subtitles not added to the MP4: $e';
     }
   }
+}
+
+/// The index of [items] as they are now; a big library's encoded off the UI isolate, as every entry carries its
+/// show's details. (Shows' maps are shared by their episodes, so handing them over is much less than encoding them.)
+FutureOr<String> _encodeIndex(List<Download> items) {
+  final json = [for (final d in items) d.toJson()];
+  if (json.length <= 100) return jsonEncode(json);
+  // Waited for only once the write before it is done: its failure isn't unhandled meanwhile.
+  return Isolate.run(() => jsonEncode(json))..ignore();
 }
 
 /// [season] as JSON; a long show's (a thousand episodes with their overviews runs to hundreds of KB) encoded off
@@ -1556,8 +1628,8 @@ String bestVariant(String master, {int maxHeight = 0}) {
   final variants = <(int bandwidth, int height, String uri)>[];
   for (var i = 0; i < lines.length; i++) {
     if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
-    int attribute(String pattern) =>
-        int.tryParse(RegExp(pattern).firstMatch(lines[i])?[1] ?? '') ?? 0;
+    int attribute(RegExp pattern) =>
+        int.tryParse(pattern.firstMatch(lines[i])?[1] ?? '') ?? 0;
     final uri = lines
         .skip(i + 1)
         .firstWhere(
@@ -1565,11 +1637,7 @@ String bestVariant(String master, {int maxHeight = 0}) {
           orElse: () => '',
         );
     if (uri.isNotEmpty) {
-      variants.add((
-        attribute(r'BANDWIDTH=(\d+)'),
-        attribute(r'RESOLUTION=\d+x(\d+)'),
-        uri,
-      ));
+      variants.add((attribute(_bandwidth), attribute(_resolution), uri));
     }
   }
   if (variants.isEmpty) {
@@ -1607,7 +1675,7 @@ String bestVariant(String master, {int maxHeight = 0}) {
       seconds += double.tryParse(line.substring(8).split(',').first) ?? 0;
     }
     out.writeln(
-      line.replaceAllMapped(RegExp(r'URI="([^"]+)"'), (m) {
+      line.replaceAllMapped(_uriAttr, (m) {
         // The video's keys keep the names saved before audio renditions were.
         final name = '${prefix == 'seg' ? '' : prefix}key${keys++}.bin';
         files[name] = base.resolve(m[1]!);
@@ -1629,7 +1697,7 @@ String formatBytes(int bytes) => bytes < 1 << 20
 @visibleForTesting
 VideoStream? withinQuality(Iterable<VideoStream> streams, int maxHeight) {
   int? height(VideoStream s) =>
-      int.tryParse(RegExp(r'\b(\d{3,4})p\b').firstMatch(s.label)?[1] ?? '');
+      int.tryParse(_labelHeight.firstMatch(s.label)?[1] ?? '');
   final sized = [
     for (final s in streams)
       if (height(s) != null) s,

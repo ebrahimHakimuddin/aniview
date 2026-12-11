@@ -12,15 +12,17 @@ import 'subtitles.dart';
 /// FFmpeg's HTTP/1.1, via [fetchBytes]) and strips the fake image prefix some hosts put in front of MPEG-TS
 /// segments (FFmpeg would otherwise probe them as PNG).
 class HlsProxy {
-  // ponytail: header sets are never evicted; one small map per opened stream is fine for a session
-  static final _headers = <Map<String, String>>[];
-  static final _qualityCaps = <int, int>{};
+  /// What each address given out is fetched with, and the resolvers of [deferred] ones. Only the latest used are
+  /// kept ([_Kept]); one in use is asked for all along, so it stays.
+  static final _routes = _Kept<_Route>();
+  static final _deferred = _Kept<Future<String> Function()>();
 
-  static final _audioLanguages = <String?>[];
-  static final _keys = <Uint8List?>[];
+  // One per download folder played through the relay, however often, so these stay small.
   static final _dirs = <String>[];
   static final _documents = <(String, String)>[];
-  static final _deferred = <Future<String> Function()>[];
+
+  static final _fileName = RegExp(r'^[^./\\][^/\\]*$');
+  static final _byteRange = RegExp(r'^bytes=(\d*)-(\d*)$');
 
   /// Leads every path, so other apps on the device can't use the relay or read downloads without an address it gave out.
   static final _token = base64Url
@@ -41,11 +43,17 @@ class HlsProxy {
     String? audioLanguage,
   }) async {
     final port = (await _server).port;
-    _headers.add(headers);
-    _keys.add(key);
-    _audioLanguages.add(audioLanguage);
-    return _local(port, _headers.length - 1, upstream, ext);
+    return _local(
+      port,
+      _routes.add(_Route(headers, key, audioLanguage)),
+      upstream,
+      ext,
+    );
   }
+
+  /// How long the master playlist [configureQuality] read may stand in for the player's own request for it, which
+  /// follows at once. Short, as its addresses can expire.
+  static const _masterFor = Duration(seconds: 15);
 
   // Read available heights before the desktop relay narrows the master playlist.
   static Future<List<int>> configureQuality(String url, int maxHeight) async {
@@ -57,17 +65,22 @@ class HlsProxy {
         !path.last.endsWith('.m3u8')) {
       return const [];
     }
-    final id = int.tryParse(path[1]);
-    if (id == null || id < 0 || id >= _headers.length) return const [];
-    _qualityCaps[id] = maxHeight;
+    final route = switch (int.tryParse(path[1])) {
+      final id? => _routes[id],
+      null => null,
+    };
+    if (route == null) return const [];
+    route.maxHeight = maxHeight;
     final encoded = path.last.split('.').first;
     final upstream = utf8.decode(
       base64Url.decode(base64Url.normalize(encoded)),
     );
-    final master = utf8.decode(
-      await fetchBytes(upstream, headers: _headers[id]),
-    );
-    return playlistHeights(master);
+    // Asked again with another cap (the height picked isn't in this stream), it's still at hand.
+    final body =
+        route.master(upstream) ??
+        await fetchBytes(upstream, headers: route.headers);
+    route.keepMaster(upstream, body);
+    return playlistHeights(utf8.decode(body));
   }
 
   /// Serves [file] from download folder [dir] to other apps (an external player), which can't read app storage.
@@ -107,7 +120,7 @@ class HlsProxy {
     final port = (await _server).port;
     Future<String>? once;
     final age = Stopwatch();
-    _deferred.add(() {
+    final id = _deferred.add(() {
       if (age.elapsed > const Duration(hours: 1)) once = null;
       if (once == null) {
         age
@@ -116,7 +129,7 @@ class HlsProxy {
       }
       return once ??= resolve()..then((_) {}, onError: (_) => once = null);
     });
-    return 'http://127.0.0.1:$port/$_token/later/${_deferred.length - 1}/stream.$ext';
+    return 'http://127.0.0.1:$port/$_token/later/$id/stream.$ext';
   }
 
   // The upstream URL lives in the path (no query) so FFmpeg's segment-extension check sees `.ts`/`.m3u8`.
@@ -138,7 +151,7 @@ class HlsProxy {
       ]) {
         // Playlist entries are relative, so segments and keys resolve to this same folder.
         // Any name in the folder itself ("[Oshi no Ko] - Episode 1.mp4"), never a way out of it.
-        if (!RegExp(r'^[^./\\][^/\\]*$').hasMatch(file)) {
+        if (!_fileName.hasMatch(file)) {
           throw const FormatException();
         }
         if (file.endsWith('.m3u8')) {
@@ -158,7 +171,7 @@ class HlsProxy {
           var start = 0, end = length - 1;
           final range = request.headers.value(HttpHeaders.rangeHeader);
           if (range != null) {
-            final match = RegExp(r'^bytes=(\d*)-(\d*)$').firstMatch(range);
+            final match = _byteRange.firstMatch(range);
             if (match != null &&
                 (match[1]!.isNotEmpty || match[2]!.isNotEmpty)) {
               if (match[1]!.isEmpty) {
@@ -196,11 +209,11 @@ class HlsProxy {
       }
       if (path case ['later', final id, _]) {
         return await response.redirect(
-          Uri.parse(await _deferred[int.parse(id)]()),
+          Uri.parse(await _deferred[int.parse(id)]!()),
         );
       }
       if (path case ['key', final id]) {
-        response.add(_keys[int.parse(id)]!);
+        response.add(_routes[int.parse(id)]!.key!);
         return await response.close();
       }
       final [id, file] = path;
@@ -208,9 +221,12 @@ class HlsProxy {
       final upstream = Uri.parse(
         utf8.decode(base64Url.decode(base64Url.normalize(encoded))),
       );
-      final headers = _headers[int.parse(id)];
+      final route = _routes[int.parse(id)]!;
+      final headers = route.headers;
       if (file.endsWith('.m3u8')) {
-        final body = await fetchBytes('$upstream', headers: headers);
+        final body =
+            route.takeMaster('$upstream') ??
+            await fetchBytes('$upstream', headers: headers);
         response.headers.contentType = ContentType(
           'application',
           'vnd.apple.mpegurl',
@@ -221,19 +237,17 @@ class HlsProxy {
             // and on Android those an upscaling player (mpv) set a cap for in configureQuality.
             switch (selectPlaylistAudio(
               utf8.decode(body, allowMalformed: true),
-              _audioLanguages[int.parse(id)],
+              route.audioLanguage,
             )) {
-              final text
-                  when usesMediaKit ||
-                      _qualityCaps.containsKey(int.parse(id)) =>
-                oneVariant(text, maxHeight: _qualityCaps[int.parse(id)] ?? 0),
+              final text when usesMediaKit || route.maxHeight != null =>
+                oneVariant(text, maxHeight: route.maxHeight ?? 0),
               final text => text,
             },
             upstream,
             (url, ext) =>
                 _local(request.requestedUri.port, int.parse(id), url, ext),
             segmentExt: file.endsWith('.vtt.m3u8') ? 'vtt' : 'ts',
-            key: _keys[int.parse(id)] == null
+            key: route.key == null
                 ? null
                 : 'http://127.0.0.1:${request.requestedUri.port}/$_token/key/$id',
           ),
@@ -264,6 +278,65 @@ class HlsProxy {
   }
 }
 
+/// What a relay address is fetched with: the stream's [headers], the [key] its segments open with when the playlist
+/// doesn't name the right one, and the audio it plays in.
+class _Route {
+  _Route(this.headers, this.key, this.audioLanguage);
+  final Map<String, String> headers;
+  final Uint8List? key;
+  final String? audioLanguage;
+
+  /// The cap [HlsProxy.configureQuality] set; null when it wasn't asked.
+  int? maxHeight;
+
+  (String upstream, Uint8List body, DateTime at)? _master;
+
+  void keepMaster(String upstream, Uint8List body) =>
+      _master = (upstream, body, DateTime.now());
+
+  /// The playlist at [upstream] as just read, if it was.
+  Uint8List? master(String upstream) => switch (_master) {
+    (final from, final body, final at)
+        when from == upstream &&
+            DateTime.now().difference(at) < HlsProxy._masterFor =>
+      body,
+    _ => null,
+  };
+
+  /// [master], once: a player asking again (a reload) gets it afresh.
+  Uint8List? takeMaster(String upstream) {
+    final body = master(upstream);
+    if (body != null) _master = null;
+    return body;
+  }
+}
+
+/// Values by the number each was given as it was added: the [_most] latest used of them. Far more than one video
+/// and the downloads running hold (a stream, its subtitles and audios), so only finished ones are let go.
+class _Kept<T> {
+  static const _most = 1024;
+  final _values = <int, T>{}; // least recently used first
+  int _next = 0;
+
+  int add(T value) {
+    _values[_next] = value;
+    if (_values.length > _most) _values.remove(_values.keys.first);
+    return _next++;
+  }
+
+  T? operator [](int id) {
+    final value = _values.remove(id);
+    if (value != null) _values[id] = value;
+    return value;
+  }
+}
+
+// Built once: the relay runs on the UI isolate, and a media playlist has a line per segment.
+final _uriAttr = RegExp(r'URI="[^"]+"'), _uriValue = RegExp(r'URI="([^"]+)"');
+final _groupId = RegExp(r'GROUP-ID="([^"]+)"'),
+    _audioGroup = RegExp(r'AUDIO="([^"]+)"'),
+    _resolution = RegExp(r'RESOLUTION=\d+x(\d+)');
+
 /// Keeps the requested audio language in every HLS rendition group.
 /// Refuses an unavailable language instead of silently playing the wrong dub.
 String selectPlaylistAudio(String playlist, String? language) {
@@ -276,9 +349,7 @@ String selectPlaylistAudio(String playlist, String? language) {
   final audio = lines.where(isAudio).toList();
   if (audio.isEmpty) return playlist;
   bool matches(String line) => line.contains('LANGUAGE="$language"');
-  final groups = audio
-      .map((line) => RegExp(r'GROUP-ID="([^"]+)"').firstMatch(line)?[1])
-      .toSet();
+  final groups = audio.map((line) => _groupId.firstMatch(line)?[1]).toSet();
   for (final group in groups) {
     if (!audio.any(
       (line) => line.contains('GROUP-ID="$group"') && matches(line),
@@ -302,7 +373,7 @@ String oneVariant(String master, {int maxHeight = 0}) {
     (l) => l.startsWith('#EXT-X-STREAM-INF'),
     uri,
   );
-  final group = RegExp(r'AUDIO="([^"]+)"').firstMatch(lines[inf])?[1];
+  final group = _audioGroup.firstMatch(lines[inf])?[1];
   bool isAudio(String l) =>
       l.startsWith('#EXT-X-MEDIA:') && l.contains('TYPE=AUDIO');
   final audio = lines.where(
@@ -310,7 +381,7 @@ String oneVariant(String master, {int maxHeight = 0}) {
   );
   // A site may list each language once per encode; the one whose address is most like the variant's is its own.
   int shared(String l) {
-    final a = RegExp(r'URI="([^"]+)"').firstMatch(l)?[1] ?? '';
+    final a = _uriValue.firstMatch(l)?[1] ?? '';
     final v = lines[uri];
     var n = 0;
     while (n < a.length && n < v.length && a[n] == v[n]) {
@@ -336,9 +407,6 @@ String oneVariant(String master, {int maxHeight = 0}) {
         l,
   ].join('\n');
 }
-
-// Built once: the relay runs on the UI isolate, and a media playlist has a line per segment.
-final _uriAttr = RegExp(r'URI="[^"]+"'), _uriValue = RegExp(r'URI="([^"]+)"');
 
 /// Points every URI in [playlist] back through [proxy]: entries of a master playlist stay `.m3u8`,
 /// entries of a media playlist (segments, keys, init maps) become `.ts`. [key], when given, is where every
@@ -418,9 +486,7 @@ List<int> playlistHeights(String master) {
   final heights = <int>{};
   for (final line in const LineSplitter().convert(master)) {
     if (!line.trimLeft().startsWith('#EXT-X-STREAM-INF:')) continue;
-    final height = int.tryParse(
-      RegExp(r'RESOLUTION=\d+x(\d+)').firstMatch(line)?[1] ?? '',
-    );
+    final height = int.tryParse(_resolution.firstMatch(line)?[1] ?? '');
     if (height != null && height > 0) heights.add(height);
   }
   return heights.toList()..sort((a, b) => b.compareTo(a));

@@ -671,6 +671,10 @@ class ExoPlayer {
   final state = ExoPlayerState();
   final stream = ExoPlayerStreams._();
 
+  /// The buffering listeners last heard of; null since [open], which sets [state]'s without telling them, so the
+  /// first report after it always reaches them.
+  bool? _toldBuffering;
+
   void _on(Map e) {
     if (e['texture'] case final int id) texture.value = id;
     Duration ms(Object? v) => Duration(milliseconds: (v as num).toInt());
@@ -688,8 +692,9 @@ class ExoPlayer {
       state.playing = playing;
       stream._playing.add(playing);
     }
-    if (e['buffering'] case final bool buffering) {
-      state.buffering = buffering;
+    if (e['buffering'] case final bool buffering
+        when buffering != state.buffering || buffering != _toldBuffering) {
+      state.buffering = _toldBuffering = buffering;
       stream._buffering.add(buffering);
     }
     if (e['completed'] case final bool completed
@@ -743,6 +748,7 @@ class ExoPlayer {
     List<SubtitleFile> subtitles = const [],
     List<SubtitleFile> audios = const [],
   }) {
+    _toldBuffering = null;
     state
       ..position = start ?? Duration.zero
       ..duration = Duration.zero

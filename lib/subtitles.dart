@@ -1,5 +1,7 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 /// Subtitle formats the players read, by the extension a file of them goes by.
@@ -12,16 +14,19 @@ String? subtitleExtOf(String url) {
   return subtitleExts.contains(ext) ? ext : null;
 }
 
+/// How much of a file [sniffSubtitle] looks at.
+const sniffedBytes = 4096;
+
 /// A subtitle file's format from what's in it, for addresses that don't say.
 String sniffSubtitle(List<int> bytes) {
   final head = utf8
-      .decode(bytes.take(4096).toList(), allowMalformed: true)
+      .decode(bytes.take(sniffedBytes).toList(), allowMalformed: true)
       .replaceFirst('\uFEFF', '')
       .trimLeft();
   if (head.startsWith('WEBVTT')) return 'vtt';
   if (head.contains('[Script Info]') || head.contains('[Events]')) return 'ass';
   if (head.startsWith('<')) return 'ttml';
-  if (RegExp(r'\d+:\d\d:\d\d,\d{3}\s*-->').hasMatch(head)) return 'srt';
+  if (_srtTime.hasMatch(head)) return 'srt';
   return 'vtt';
 }
 
@@ -54,7 +59,11 @@ Duration? _parseTime(String s) {
 final _tag = RegExp(r'<[^>]*>'),
     _drawing = RegExp(r'\\p[1-9]'),
     _override = RegExp(r'\{[^}]*\}'),
-    _newline = RegExp(r'\\[Nn]');
+    _newline = RegExp(r'\\[Nn]'),
+    _srtTime = RegExp(r'\d+:\d\d:\d\d,\d{3}\s*-->'),
+    _labelBreak = RegExp(r'[-_ ]'),
+    _threeLetters = RegExp(r'^[a-z]{3}$'),
+    _paddedBlank = RegExp(r'^[ \t]+\r?$', multiLine: true);
 
 String _plain(String s) => s
     .replaceAll(_tag, '')
@@ -200,9 +209,9 @@ String languageCode(String label) {
   for (final MapEntry(:key, :value) in _languages.entries) {
     if (l.startsWith(key)) return value;
   }
-  final short = l.split(RegExp(r'[-_ ]')).first;
+  final short = l.split(_labelBreak).first;
   if (_shortCodes[short] case final code?) return code;
-  if (RegExp(r'^[a-z]{3}$').hasMatch(short)) return short;
+  if (_threeLetters.hasMatch(short)) return short;
   return 'und';
 }
 
@@ -218,7 +227,18 @@ Future<void> embedSubtitles(
     for (final t in tracks)
       if (t.$2.isNotEmpty) t,
   ];
-  if (tracks.isEmpty) return;
+  final cues = tracks.fold(0, (n, t) => n + t.$2.length);
+  if (cues == 0) return;
+  // An episode's worth of lines is built off the UI isolate; a few here, where spawning one would cost more.
+  if (cues < 200) return _embed(path, tracks);
+  final work = tracks;
+  await Isolate.run(() => _embed(path, work));
+}
+
+Future<void> _embed(
+  String path,
+  List<(String label, List<Cue> cues)> tracks,
+) async {
   final file = await File(path)
       .open(mode: FileMode.append); // read-write, nothing cut
   try {
@@ -245,7 +265,7 @@ Future<void> embedSubtitles(
     for (final (label, cues) in tracks) {
       final (data, durations) = _samples(cues, movieMs);
       final offset = mdatAt + 16 + samples.length;
-      samples.add(data.expand((s) => s).toList());
+      data.forEach(samples.add);
       traks.add(
         _trak(
           id: nextId++,
@@ -327,38 +347,54 @@ List<_Box> _boxes(Uint8List data, int at) {
 
 /// tx3g samples covering [0, end): the text on screen in each stretch between cue changes (overlapping cues shown
 /// together), empty between them. Durations in milliseconds.
-(List<List<int>>, List<int>) _samples(List<Cue> cues, int endMs) {
-  final edges = <int>{0};
-  for (final c in cues) {
-    edges
-      ..add(c.start.inMilliseconds.clamp(0, endMs))
-      ..add(c.end.inMilliseconds.clamp(0, endMs));
+(List<Uint8List>, List<int>) _samples(List<Cue> cues, int endMs) {
+  // What comes up and goes at each change, by place in [cues]: their order is the order they're shown in.
+  final changes = SplayTreeMap<int, ({List<int> up, List<int> gone})>();
+  ({List<int> up, List<int> gone}) at(int ms) =>
+      changes[ms] ??= (up: [], gone: []);
+  at(0);
+  for (final (i, c) in cues.indexed) {
+    final start = c.start.inMilliseconds.clamp(0, endMs);
+    final end = c.end.inMilliseconds.clamp(0, endMs);
+    final (:up, gone: _) = at(start);
+    final (up: _, :gone) = at(end);
+    if (start >= end) continue; // never on screen, but still an edge
+    up.add(i);
+    gone.add(i);
   }
-  final times = edges.toList()..sort();
-  final data = <List<int>>[], durations = <int>[];
+  final times = changes.keys.toList();
+  final data = <Uint8List>[], durations = <int>[];
+  final showing = SplayTreeSet<int>();
   for (var i = 0; i + 1 < times.length; i++) {
     final from = times[i], to = times[i + 1];
-    final text = [
-      for (final c in cues)
-        if (c.start.inMilliseconds <= from && c.end.inMilliseconds >= to)
-          c.text,
-    ].join('\n');
-    final bytes = utf8.encode(text);
+    final (:up, :gone) = changes[from]!;
+    showing
+      ..removeAll(gone)
+      ..addAll(up);
+    final bytes = utf8.encode(
+      [for (final c in showing) cues[c].text].join('\n'),
+    );
     // Repeated text (or silence) runs on in the sample before.
-    if (data.isNotEmpty && _sameBytes(data.last.skip(2).toList(), bytes)) {
+    if (data.isNotEmpty && _holds(data.last, bytes)) {
       durations.last += to - from;
       continue;
     }
-    data.add([..._u16(bytes.length), ...bytes]);
+    data.add(
+      Uint8List(2 + bytes.length)
+        ..[0] = (bytes.length >> 8) & 255
+        ..[1] = bytes.length & 255
+        ..setAll(2, bytes),
+    );
     durations.add(to - from);
   }
   return (data, durations);
 }
 
-bool _sameBytes(List<int> a, List<int> b) {
-  if (a.length != b.length) return false;
-  for (var i = 0; i < a.length; i++) {
-    if (a[i] != b[i]) return false;
+/// Whether [sample] is [text] after its two bytes of length.
+bool _holds(Uint8List sample, List<int> text) {
+  if (sample.length != text.length + 2) return false;
+  for (var i = 0; i < text.length; i++) {
+    if (sample[i + 2] != text[i]) return false;
   }
   return true;
 }
@@ -471,5 +507,4 @@ List<int> _trak({
 
 // FFmpeg treats padded blank lines in Netflix WebVTT headers as cue IDs and
 // can discard every following cue. Keep actual text and timing unchanged.
-String normalizeWebVtt(String text) =>
-    text.replaceAll(RegExp(r'^[ \t]+\r?$', multiLine: true), '');
+String normalizeWebVtt(String text) => text.replaceAll(_paddedBlank, '');

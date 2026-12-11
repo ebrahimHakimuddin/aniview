@@ -41,13 +41,15 @@ class Release {
   final String? page;
 
   /// The group that released it: the "[Group]" its title starts with.
-  String? get group => RegExp(r'^\[([^\]]+)\]').firstMatch(title)?[1];
+  String? get group => _groupTag.firstMatch(title)?[1];
 
   String get magnet =>
       'magnet:?xt=urn:btih:$hash&dn=${Uri.encodeQueryComponent(title)}'
       '&tr=${Uri.encodeQueryComponent('http://nyaa.tracker.wf:7777/announce')}'
       '&tr=${Uri.encodeQueryComponent('udp://tracker.opentrackr.org:1337/announce')}';
 }
+
+final _groupTag = RegExp(r'^\[([^\]]+)\]');
 
 /// The releases in a Nyaa RSS page.
 List<Release> nyaaReleases(String rss) => [
@@ -118,50 +120,53 @@ String _unescape(String s) => s
 /// for one episode); no episodes when it numbers none (a season pack).
 typedef Held = ({int? season, num? from, num? to});
 
+// Built once: a search reads hundreds of names, and each is tried against most of these.
+final _noise = RegExp(
+      r'\[[0-9a-f]{8}\]|\.(mkv|mp4|avi|webm)$|\b\d{3,4}[pi]\b|\b\d{3,4}x\d{3,4}\b|\b[xh]\.?26[45]\b'
+      r'|\b(?:8|10)[- ]?bits?\b|\d\.\d\b|\b(?:19|20)\d\d\b',
+      caseSensitive: false,
+    ),
+    _seasonEpisode = RegExp(
+      r'\bS(\d{1,2})[\s.]?E(\d{1,4}(?:\.5)?)(?:v\d)?(?:\s?-\s?E?(\d{1,4}))?\b',
+      caseSensitive: false,
+    ),
+    _seasonMarker = RegExp(
+      r'\bS(\d{1,2})(?:v\d)?\b|\bSeason (\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th) Season\b',
+      caseSensitive: false,
+    ),
+    // "(01-28)", "01 ~ 12"; never "Title - 05", which is one episode.
+    _episodeRange = RegExp(
+      r'(?<![\w.])(\d{1,4})(?:-|\s?~\s?| to )(\d{1,4})(?![\w.])',
+    ),
+    _dashed = RegExp(r'\s-\s(\d{1,4}(?:\.5)?)(?:v\d)?(?=\s|$|\[|\()'),
+    _spelled = RegExp(
+      r'\bEp?(?:isode)?\.?\s?(\d{1,4})(?:v\d)?\b',
+      caseSensitive: false,
+    ),
+    _bracketed = RegExp(r'\[(\d{1,4})(?:v\d)?\]'),
+    _leading = RegExp(r'^\s*(\d{1,4})(?:v\d)?(?=\s|$)');
+
 Held episodesIn(String name) {
-  final s = name
-      .replaceAll(
-        RegExp(
-          r'\[[0-9a-f]{8}\]|\.(mkv|mp4|avi|webm)$|\b\d{3,4}[pi]\b|\b\d{3,4}x\d{3,4}\b|\b[xh]\.?26[45]\b'
-          r'|\b(?:8|10)[- ]?bits?\b|\d\.\d\b|\b(?:19|20)\d\d\b',
-          caseSensitive: false,
-        ),
-        ' ',
-      )
-      .replaceAll('_', ' ');
+  final s = name.replaceAll(_noise, ' ').replaceAll('_', ' ');
   num n(String v) => num.parse(v);
-  final se = RegExp(
-    r'\bS(\d{1,2})[\s.]?E(\d{1,4}(?:\.5)?)(?:v\d)?(?:\s?-\s?E?(\d{1,4}))?\b',
-    caseSensitive: false,
-  ).firstMatch(s);
+  final se = _seasonEpisode.firstMatch(s);
   if (se != null) {
     return (season: int.parse(se[1]!), from: n(se[2]!), to: n(se[3] ?? se[2]!));
   }
-  final marker = RegExp(
-    r'\bS(\d{1,2})(?:v\d)?\b|\bSeason (\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th) Season\b',
-    caseSensitive: false,
-  ).firstMatch(s);
+  final marker = _seasonMarker.firstMatch(s);
   final season = marker == null
       ? null
       : int.parse(marker[1] ?? marker[2] ?? marker[3]!);
-  // "(01-28)", "01 ~ 12"; never "Title - 05", which is one episode.
-  final range = RegExp(
-    r'(?<![\w.])(\d{1,4})(?:-|\s?~\s?| to )(\d{1,4})(?![\w.])',
-  ).firstMatch(s);
+  final range = _episodeRange.firstMatch(s);
   if (range != null && n(range[1]!) < n(range[2]!)) {
     return (season: season, from: n(range[1]!), to: n(range[2]!));
   }
   final one =
       // The last " - 05": a title may have a " - " of its own.
-      RegExp(r'\s-\s(\d{1,4}(?:\.5)?)(?:v\d)?(?=\s|$|\[|\()')
-          .allMatches(s)
-          .lastOrNull ??
-      RegExp(
-        r'\bEp?(?:isode)?\.?\s?(\d{1,4})(?:v\d)?\b',
-        caseSensitive: false,
-      ).firstMatch(s) ??
-      RegExp(r'\[(\d{1,4})(?:v\d)?\]').firstMatch(s) ??
-      RegExp(r'^\s*(\d{1,4})(?:v\d)?(?=\s|$)').firstMatch(s);
+      _dashed.allMatches(s).lastOrNull ??
+      _spelled.firstMatch(s) ??
+      _bracketed.firstMatch(s) ??
+      _leading.firstMatch(s);
   final v = one == null ? null : n(one[1]!);
   return (season: season, from: v, to: v);
 }
@@ -954,39 +959,43 @@ List<Release> rankReleases(
   Set<String> cached, {
   String? group,
 }) {
-  int resolution(Release r) => r.title.contains('1080')
-      ? 3
-      : r.title.contains('720')
-      ? 2
-      : r.title.contains('2160')
-      ? 1
-      : 0;
-  bool single(Release r) {
+  int flag(bool b) => b ? 1 : 0;
+  // What each is ranked by, the most telling first; read once each, as the sort compares a release many times.
+  List<int> rank(Release r) {
     final held = episodesIn(r.title);
-    return held.from != null && held.from == held.to;
+    return [
+      flag(cached.contains(r.hash)),
+      flag(group != null && r.group == group),
+      switch (r.curated) {
+        Curated.best => 2,
+        Curated.alt => 1,
+        null => 0,
+      },
+      flag(r.trusted),
+      r.title.contains('1080')
+          ? 3
+          : r.title.contains('720')
+          ? 2
+          : r.title.contains('2160')
+          ? 1
+          : 0,
+      flag(held.from != null && held.from == held.to), // a single episode
+      r.seeders,
+    ];
   }
 
-  int curation(Release r) => switch (r.curated) {
-    Curated.best => 2,
-    Curated.alt => 1,
-    null => 0,
-  };
-  int flag(bool b) => b ? 1 : 0;
-  return [
-    for (final r in releases)
-      if (r.seeders > 0 || cached.contains(r.hash)) r,
-  ]..sort(
-    (a, b) => [
-      flag(cached.contains(b.hash)) - flag(cached.contains(a.hash)),
-      flag(group != null && b.group == group) -
-          flag(group != null && a.group == group),
-      curation(b) - curation(a),
-      flag(b.trusted) - flag(a.trusted),
-      resolution(b) - resolution(a),
-      flag(single(b)) - flag(single(a)),
-      b.seeders - a.seeders,
-    ].firstWhere((c) => c != 0, orElse: () => 0),
-  );
+  final ranked =
+      [
+        for (final r in releases)
+          if (r.seeders > 0 || cached.contains(r.hash)) (r, rank(r)),
+      ]..sort((a, b) {
+        for (var i = 0; i < a.$2.length; i++) {
+          final order = b.$2[i] - a.$2[i];
+          if (order != 0) return order;
+        }
+        return 0;
+      });
+  return [for (final (r, _) in ranked) r];
 }
 
 String _label(Release r, bool cached) => [

@@ -191,6 +191,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   /// The pill over the video; a notifier so drags and scrubs, which update it per event, rebuild only the pill.
   final _hintNote = ValueNotifier<({String text, IconData? icon})?>(null);
+
+  /// Side-sliding progress-sync banner (NVIDIA overlay style); separate from [_hintNote] so seeks don't clobber it.
+  final _progressNote =
+      ValueNotifier<({String title, String subtitle, IconData icon})?>(null);
   bool controls = true, locked = false;
 
   /// Whether the subtitle timing panel is up (see [_SubtitleSync]); the controls stay up with it.
@@ -226,7 +230,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// Where a drag or held key is scrubbing to; only the timelines listen, so scrubbing doesn't rebuild the player.
   final _seekTarget = ValueNotifier<Duration?>(null);
   Duration? _startAt; // where the current server was asked to start
-  Timer? _hideTimer, _hintTimer;
+  Timer? _hideTimer, _hintTimer, _progressTimer;
   late final List<StreamSubscription> _subs;
   final _playFocus = FocusNode();
   // Out of traversal: it spans the screen, so the D-pad would otherwise land on it between buttons.
@@ -251,7 +255,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _controlsNode.traversalDescendants.firstOrNull?.requestFocus();
   }
 
-  int _shownSecond = -1;
+  /// The second playing, for what shows it (see [_OnTick]): only that rebuilds as it changes, not the player.
+  final _positionSecond = ValueNotifier(const Duration(seconds: -1));
+  late final _clock = Listenable.merge([_positionSecond, _seekTarget]);
+
+  /// What else the screen shows of the player that changes without an event of its own.
+  Object? _shownState;
+
   // Home on a TV or switching apps may be the last chance: the app can be closed from there.
   late final _lifecycle = AppLifecycleListener(
     onHide: () {
@@ -655,6 +665,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
     _hideTimer?.cancel();
     _hintTimer?.cancel();
+    _progressTimer?.cancel();
     _timelineTimer?.cancel();
     _seekHover.dispose();
     Pip.shown.removeListener(_pipChanged);
@@ -662,8 +673,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     Pip.update(wanted: false);
     Pip.leave().ignore();
     _hintNote.dispose();
+    _progressNote.dispose();
     _volume.dispose();
     _seekTarget.dispose();
+    _positionSecond.dispose();
     _upscaler?.dispose();
     _partyChanges?.cancel();
     _party?.detach();
@@ -810,6 +823,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
           quality == 0 ? Settings.streamQuality : quality,
         );
         if (stale()) return;
+        // Only moves the cap: the playlist just read is still at hand (see [HlsProxy.configureQuality]).
         if (quality != 0 && !heights.contains(quality)) {
           quality = 0;
           await configureQuality(address.url, Settings.streamQuality);
@@ -1068,9 +1082,20 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _hint('Skipped ${_skipName(skip.type)}');
     }
     if (session.dueForSave(position)) _saveHistory();
-    if (position.inSeconds != _shownSecond) {
-      _shownSecond = position.inSeconds;
-      _refresh();
+    if (position.inSeconds != _positionSecond.value.inSeconds) {
+      _positionSecond.value = Duration(seconds: position.inSeconds);
+      final state = (
+        player.state.duration,
+        player.state.heights,
+        _upscaler?.tier,
+        _onMpv,
+      );
+      if (state != _shownState) {
+        _shownState = state;
+        _refresh();
+      } else if (mounted && _keysAstray) {
+        _takeKeys();
+      }
       _publish();
     }
   }
@@ -1142,16 +1167,31 @@ class _PlayerScreenState extends State<PlayerScreen> {
       case SyncResult.skipped:
         break;
       case SyncResult.saved:
-        _hint(
-          'Progress updated · Episode $number',
+        _showProgressNotice(
+          title: 'Progress updated',
+          subtitle: 'Episode $number',
           icon: Icons.check_circle_rounded,
         );
       case SyncResult.queued:
-        _hint(
-          'Saved · syncs next time you open the app',
+        _showProgressNotice(
+          title: 'Saved',
+          subtitle: 'Syncs next time you open the app',
           icon: Icons.cloud_off_rounded,
         );
     }
+  }
+
+  void _showProgressNotice({
+    required String title,
+    required String subtitle,
+    required IconData icon,
+  }) {
+    _progressTimer?.cancel();
+    if (!mounted) return;
+    _progressNote.value = (title: title, subtitle: subtitle, icon: icon);
+    _progressTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) _progressNote.value = null;
+    });
   }
 
   void _scheduleHide() {
@@ -1239,8 +1279,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _ => Icons.forward_rounded,
   };
 
-  /// The video, rebuilt only when the picture fit or the subtitles' height changes: the rest of the screen
-  /// refreshes every second.
+  /// The video, rebuilt only when the picture fit or the subtitles' height changes, however often the rest of the
+  /// screen refreshes.
   Widget? _video;
   BoxFit? _videoFit;
   double? _videoSubtitleBottom, _videoSubtitleScale;
@@ -1281,22 +1321,49 @@ class _PlayerScreenState extends State<PlayerScreen> {
     return _video!;
   }
 
+  /// With the controls hidden, the remote's keys go to the player itself (see [_onKey]); whether something else has
+  /// them.
+  bool get _keysAstray =>
+      (isTv || isDesktop) &&
+      !controls &&
+      !_syncing &&
+      !_keys.hasPrimaryFocus &&
+      !_typing;
+
+  void _takeKeys() {
+    if (mounted &&
+        !controls &&
+        ModalRoute.of(context)?.isCurrent == true &&
+        _scaffold.currentState?.isEndDrawerOpen != true) {
+      _keys.requestFocus();
+    }
+  }
+
+  /// The app's theme with the controls' own buttons, made once per theme.
+  ThemeData _themed(ThemeData app) {
+    if (!identical(app, _appTheme)) {
+      _appTheme = app;
+      _controlsTheme = app.copyWith(
+        iconButtonTheme: IconButtonThemeData(
+          style: _onVideo(
+            IconButton.styleFrom(
+              foregroundColor: Colors.white,
+              disabledForegroundColor: Colors.white30,
+            ),
+          ),
+        ),
+      );
+    }
+    return _controlsTheme;
+  }
+
+  ThemeData? _appTheme;
+  late ThemeData _controlsTheme;
+
   @override
   Widget build(BuildContext context) {
-    // With the controls hidden, the remote's keys go to the player itself (see _onKey).
-    if ((isTv || isDesktop) &&
-        !controls &&
-        !_syncing &&
-        !_keys.hasPrimaryFocus &&
-        !_typing) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted &&
-            !controls &&
-            ModalRoute.of(context)?.isCurrent == true &&
-            _scaffold.currentState?.isEndDrawerOpen != true) {
-          _keys.requestFocus();
-        }
-      });
+    if (_keysAstray) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _takeKeys());
     }
     return Focus(
       focusNode: _keys,
@@ -1305,16 +1372,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
           _onKey(event) ? KeyEventResult.handled : KeyEventResult.ignored,
       child: Theme(
         // Controls sit on video, so they're white whatever the theme's accents.
-        data: Theme.of(context).copyWith(
-          iconButtonTheme: IconButtonThemeData(
-            style: _onVideo(
-              IconButton.styleFrom(
-                foregroundColor: Colors.white,
-                disabledForegroundColor: Colors.white30,
-              ),
-            ),
-          ),
-        ),
+        data: _themed(Theme.of(context)),
         child: _player(context),
       ),
     );
@@ -1323,7 +1381,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Widget _player(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
     final position = player.state.position;
-    final skip = session.skipButton(position);
     final loading =
         error == null && (current == null || player.state.buffering);
     // A mouse clicks, wheels and hovers instead (see [_pointer]).
@@ -1333,7 +1390,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
         : _inParty && Settings.holdGesture != 'pause'
         ? 'off' // 2× would pull everyone along, or a guest out of step
         : Settings.holdGesture;
-    final upNext = _upNext(position);
 
     // On TV, Back first hides the controls, like Netflix.
     return PopScope(
@@ -1480,7 +1536,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                 milliseconds: (d.delta.dx * 250).round(),
                               ),
                         );
-                        final diff = (target - position).inSeconds;
+                        final diff = (target - player.state.position).inSeconds;
                         _hint(
                           '${formatDuration(target)}  (${diff >= 0 ? '+' : ''}${diff}s)',
                           sticky: true,
@@ -1554,6 +1610,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         ),
                 ),
               ),
+              IgnorePointer(
+                key: const ValueKey('progress-notice'),
+                child: _ProgressOverlay(note: _progressNote),
+              ),
               // Keyed too (see there): the party's indicator comes and goes with the controls, and its chat with the party.
               if (_inParty && (!controls || locked)) _partyIndicator(),
               ?_chatOverlay(size),
@@ -1571,13 +1631,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     child: RepaintBoundary(
                       child: Focus(
                         focusNode: _controlsNode,
-                        child: locked
-                            ? _lockedOverlay()
-                            : isTv
-                            ? _tvOverlay(position, loading)
-                            : isDesktop
-                            ? _deskOverlay(position, loading)
-                            : _overlay(position, loading),
+                        child: _Shown(
+                          controls,
+                          child: locked
+                              ? _lockedOverlay()
+                              : isTv
+                              ? _tvOverlay(position, loading)
+                              : isDesktop
+                              ? _deskOverlay(position, loading)
+                              : _overlay(position, loading),
+                        ),
                       ),
                     ),
                   ),
@@ -1592,36 +1655,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     child: SafeArea(top: false, child: _timeline(position)),
                   ),
                 ),
-              // On desktop they stay with the controls up, lifted over the bar: reaching for them with the pointer
-              // brings the controls up.
-              if (upNext != null && !locked && (isDesktop || !controls))
-                AnimatedPositioned(
-                  duration: motionMs(context, 200),
-                  right: isTv ? tvMargin : 24,
-                  bottom: isTv ? 32 : (controls ? _deskBarHeight : 24),
-                  // OK takes the offer on TV (see _onKey), so it never holds focus.
-                  child: ExcludeFocus(excluding: isTv, child: upNext),
-                )
-              else if (skip != null &&
-                  !locked &&
-                  (isDesktop ||
-                      !controls)) // elsewhere the controls have their own
-                AnimatedPositioned(
-                  duration: motionMs(context, 200),
-                  right: isTv ? tvMargin : 24,
-                  bottom: isTv ? 48 : (controls ? _deskBarHeight : 32),
-                  child: ExcludeFocus(
-                    excluding: isTv,
-                    // The theme's accent, as the app's other main actions.
-                    child: FilledButton.icon(
-                      onPressed: () => player.seek(skip.end),
-                      icon: const Icon(Icons.fast_forward_rounded),
-                      label: Text(
-                        'Skip ${_skipName(skip.type)}${isTv ? ' · OK' : ''}',
-                      ),
-                    ),
-                  ),
-                ),
+              _OnTick(_positionSecond, _offer),
               ?_tvReactions(),
               ..._chatBar(),
               if (_syncing && error == null)
@@ -1638,6 +1672,39 @@ class _PlayerScreenState extends State<PlayerScreen> {
               if (error != null) _errorView(),
             ]),
           ),
+        ),
+      ),
+    );
+  }
+
+  /// The next episode's card, else the skip for the range playing, over the video.
+  Widget _offer(BuildContext context) {
+    // On desktop they stay with the controls up, lifted over the bar: reaching for them with the pointer brings the
+    // controls up. Elsewhere the controls have their own.
+    if (locked || !isDesktop && controls) return const SizedBox.shrink();
+    final position = player.state.position;
+    if (_upNext(position) case final upNext?) {
+      return AnimatedPositioned(
+        duration: motionMs(context, 200),
+        right: isTv ? tvMargin : 24,
+        bottom: isTv ? 32 : (controls ? _deskBarHeight : 24),
+        // OK takes the offer on TV (see _onKey), so it never holds focus.
+        child: ExcludeFocus(excluding: isTv, child: upNext),
+      );
+    }
+    final skip = session.skipButton(position);
+    if (skip == null) return const SizedBox.shrink();
+    return AnimatedPositioned(
+      duration: motionMs(context, 200),
+      right: isTv ? tvMargin : 24,
+      bottom: isTv ? 48 : (controls ? _deskBarHeight : 32),
+      child: ExcludeFocus(
+        excluding: isTv,
+        // The theme's accent, as the app's other main actions.
+        child: FilledButton.icon(
+          onPressed: () => player.seek(skip.end),
+          icon: const Icon(Icons.fast_forward_rounded),
+          label: Text('Skip ${_skipName(skip.type)}${isTv ? ' · OK' : ''}'),
         ),
       ),
     );
@@ -1993,7 +2060,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   /// The skip for the range being played, else a fixed jump forward. On desktop the floating skip stays up over
   /// the controls, so this one only jumps then.
-  Widget _skipButton(Duration position) {
+  Widget _skipButton(Duration _) => _OnTick(_positionSecond, (context) {
+    final position = player.state.position;
     final skip =
         Settings.skipMode == SkipMode.off ||
             (isDesktop && session.skipButton(position) != null)
@@ -2011,33 +2079,30 @@ class _PlayerScreenState extends State<PlayerScreen> {
             : 'Skip ${_skipName(skip.type)}',
       ),
     );
-  }
+  });
 
-  /// The position, the seek bar and the length. Rebuilt alone while scrubbing (see [_scrubbed]).
-  Widget _timeline(Duration position) {
-    final duration = player.state.duration;
+  /// The position, the seek bar and the length. Rebuilt alone as it plays and while scrubbing (see [_scrubbed]).
+  Widget _timeline(Duration _) {
     const tabular = TextStyle(
       color: Colors.white,
       fontFeatures: [FontFeature.tabularFigures()],
     );
-    return _scrubbed(
-      (shown) => Row(
+    return _scrubbed((shown) {
+      final duration = player.state.duration;
+      return Row(
         children: [
           Text(formatDuration(shown), style: tabular),
           Expanded(child: ExcludeFocus(child: _seekBar(shown, duration))),
           Text(formatDuration(duration), style: tabular),
         ],
-      ),
-    );
+      );
+    });
   }
 
   /// [build] with the time to show: the scrub target, else where it plays. Read live, not the build's position:
   /// letting go of a scrub rebuilds only this, and [ExoPlayer.seek] has already moved the position there.
   Widget _scrubbed(Widget Function(Duration shown) build) =>
-      ValueListenableBuilder(
-        valueListenable: _seekTarget,
-        builder: (context, target, _) => build(target ?? player.state.position),
-      );
+      _OnTick(_clock, (_) => build(_seekTarget.value ?? player.state.position));
 
   /// Names the focused TV control, between the times under the seek bar.
   final _tvLabel = ValueNotifier<String>('');
@@ -2047,10 +2112,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// row of controls, play the largest. No lock or gestures, which are for touch.
   Widget _tvOverlay(Duration position, bool loading) {
     final title = episode.title;
-    final duration = player.state.duration;
-    final skip = Settings.skipMode == SkipMode.off
-        ? null
-        : session.activeSkip(position);
     const tabular = TextStyle(
       color: Colors.white,
       fontSize: 16,
@@ -2131,8 +2192,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
           ),
           const Spacer(),
           // The skip for the range playing, where the eye already is.
-          if (skip != null)
-            Align(
+          _OnTick(_positionSecond, (_) {
+            final skip = Settings.skipMode == SkipMode.off
+                ? null
+                : session.activeSkip(player.state.position);
+            if (skip == null) return const SizedBox.shrink();
+            return Align(
               alignment: Alignment.centerRight,
               child: Padding(
                 padding: const EdgeInsets.only(bottom: 12),
@@ -2142,7 +2207,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   () => player.seek(skip.end),
                 ),
               ),
-            ),
+            );
+          }),
           Focus(
             onFocusChange: (v) {
               if (v) _tvLabel.value = 'Seek · Left or right';
@@ -2170,7 +2236,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     opacity: focused ? 1 : .85,
                     duration: motionMs(context, 150),
                     child: ExcludeFocus(
-                      child: _scrubbed((shown) => _seekBar(shown, duration)),
+                      child: _scrubbed(
+                        (shown) => _seekBar(shown, player.state.duration),
+                      ),
                     ),
                   ),
                 );
@@ -2202,14 +2270,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     ),
                   ),
                 ),
-                _scrubbed(
-                  (shown) => Text(
+                _scrubbed((shown) {
+                  final duration = player.state.duration;
+                  return Text(
                     duration > Duration.zero
                         ? '-${formatDuration(duration - shown)}'
                         : '',
                     style: tabular,
-                  ),
-                ),
+                  );
+                }),
               ],
             ),
           ),
@@ -2924,6 +2993,62 @@ class _TvControlState extends State<_TvControl> {
   }
 }
 
+/// Whether what's inside is on screen: hidden, an [_OnTick] in it stops until it's back.
+class _Shown extends InheritedWidget {
+  const _Shown(this.shown, {required super.child});
+  final bool shown;
+
+  static bool of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_Shown>()?.shown ?? true;
+
+  @override
+  bool updateShouldNotify(_Shown old) => shown != old.shown;
+}
+
+/// What shows the time: [builder] again at each change of [tick], and at once on coming back into sight ([_Shown]).
+/// It reads the player as it is then, never a time from when the screen was built.
+class _OnTick extends StatefulWidget {
+  const _OnTick(this.tick, this.builder);
+  final Listenable tick;
+  final WidgetBuilder builder;
+
+  @override
+  State<_OnTick> createState() => _OnTickState();
+}
+
+class _OnTickState extends State<_OnTick> {
+  Listenable? _heard;
+
+  void _listen(Listenable? tick) {
+    if (identical(tick, _heard)) return;
+    _heard?.removeListener(_rebuild);
+    _heard = tick?..addListener(_rebuild);
+  }
+
+  void _rebuild() => setState(() {});
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _listen(_Shown.of(context) ? widget.tick : null);
+  }
+
+  @override
+  void didUpdateWidget(_OnTick old) {
+    super.didUpdateWidget(old);
+    if (_heard != null) _listen(widget.tick);
+  }
+
+  @override
+  void dispose() {
+    _listen(null);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context);
+}
+
 /// A round transport control: translucent on video, solid when focused on TV (from the theme).
 class _RoundButton extends StatelessWidget {
   const _RoundButton(
@@ -3081,6 +3206,166 @@ class _SubtitleSync extends StatelessWidget {
                 ],
               ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+typedef _ProgressNoticeData = ({String title, String subtitle, IconData icon});
+
+/// Edge-hugging side banner that slides in from the right edge when watch progress syncs.
+class _ProgressOverlay extends StatefulWidget {
+  const _ProgressOverlay({required this.note});
+
+  final ValueNotifier<_ProgressNoticeData?> note;
+
+  @override
+  State<_ProgressOverlay> createState() => _ProgressOverlayState();
+}
+
+class _ProgressOverlayState extends State<_ProgressOverlay>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _anim;
+  late final CurvedAnimation _curved;
+  late final Animation<Offset> _slide;
+  _ProgressNoticeData? _last;
+
+  @override
+  void initState() {
+    super.initState();
+    _anim = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 260),
+      reverseDuration: const Duration(milliseconds: 200),
+    )..addStatusListener(_onStatus);
+    _curved = CurvedAnimation(
+      parent: _anim,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    _slide = Tween(
+      begin: const Offset(1, 0),
+      end: Offset.zero,
+    ).animate(_curved);
+    _last = widget.note.value;
+    if (_last != null) _anim.forward();
+    widget.note.addListener(_onChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _ProgressOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.note != widget.note) {
+      oldWidget.note.removeListener(_onChanged);
+      widget.note.addListener(_onChanged);
+      _onChanged();
+    }
+  }
+
+  void _onStatus(AnimationStatus status) {
+    if (status == AnimationStatus.dismissed && widget.note.value == null) {
+      setState(() => _last = null);
+    }
+  }
+
+  void _onChanged() {
+    final next = widget.note.value;
+    if (next != null) {
+      setState(() => _last = next);
+      _anim.duration = motionMs(context, 260);
+      _anim.forward(from: _anim.isDismissed ? 0 : null);
+    } else if (!_anim.isDismissed) {
+      _anim.reverseDuration = motionMs(context, 200);
+      _anim.reverse();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.note.removeListener(_onChanged);
+    _curved.dispose();
+    _anim.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final data = widget.note.value ?? _last;
+    if (data == null) return const SizedBox.shrink();
+    // Hug the physical right edge on every platform while keeping text clear of phone notches / TV overscan.
+    final rightInset = isTv ? tvMargin : MediaQuery.paddingOf(context).right;
+
+    return SafeArea(
+      right: false,
+      child: Align(
+        alignment: Alignment.topRight,
+        child: Padding(
+          padding: EdgeInsets.only(top: isTv ? 24 : 16),
+          child: RepaintBoundary(
+            child: ClipRect(
+              child: SlideTransition(
+                position: _slide,
+                child: FadeTransition(
+                  opacity: _curved,
+                  child: DecoratedBox(
+                    // Dark in every theme, matching the player's hint pill, flush with the right edge.
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: .72),
+                      borderRadius: const BorderRadius.horizontal(
+                        left: Radius.circular(radiusLarge),
+                      ),
+                    ),
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        16,
+                        10,
+                        20 + rightInset,
+                        10,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            data.icon,
+                            size: 20,
+                            color: data.icon == Icons.check_circle_rounded
+                                ? scheme.primary
+                                : Colors.white70,
+                          ),
+                          const SizedBox(width: 10),
+                          Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                data.title,
+                                style: const TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.white,
+                                  height: 1.2,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                data.subtitle,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.white70,
+                                  height: 1.2,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ),
         ),
       ),
