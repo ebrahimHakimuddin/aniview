@@ -28,6 +28,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  PUB_CACHE: ${{ runner.temp }}/pub-cache
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -40,6 +43,11 @@ jobs:
           # Pinned so a new Flutter release can't turn the build red on its own; bump it with the local fvm version.
           flutter-version: 3.47.3
           cache: true
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.PUB_CACHE }}
+          key: ${{ runner.os }}-pub-${{ hashFiles('pubspec.lock') }}
+          restore-keys: ${{ runner.os }}-pub-
       - run: flutter pub get
       - run: flutter analyze
       - run: flutter test
@@ -47,9 +55,10 @@ jobs:
       - run: python3 tool/check_macos_bundle.py
       - run: python3 tool/check_ios_bundle.py
 
-  # Compile for actual iPhone hardware without signing credentials; the package job publishes the IPA.
+  # Compile for actual iPhone hardware on PRs; non-PR runs build the release IPA in `package`.
   ios:
     needs: check
+    if: github.event_name == 'pull_request'
     runs-on: xcode-27
     timeout-minutes: 45
     steps:
@@ -59,11 +68,19 @@ jobs:
           channel: stable
           flutter-version: 3.47.3
           cache: true
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ env.PUB_CACHE }}
+            ios/Pods
+          key: ${{ runner.os }}-ios-${{ hashFiles('pubspec.lock', 'ios/Podfile.lock') }}
+          restore-keys: ${{ runner.os }}-ios-
       - run: flutter pub get
       - run: flutter build ios --release --no-codesign
       - run: python3 tool/check_ios_bundle.py build/ios/iphoneos/Runner.app
 
-  # Builds each target on its own OS, since none of them cross-compiles; the tests above run on Linux only.
+  # Builds each target on its own OS. Windows and macOS debug builds run on PRs only, since `package` builds their
+  # release installers on main and workflow_dispatch; Android APK always runs here.
   build:
     needs: check
     strategy:
@@ -72,10 +89,14 @@ jobs:
         include:
           - os: ubuntu-latest
             target: apk --debug
+            pr_only: false
           - os: windows-2022
             target: windows --debug
+            pr_only: true
           - os: macos-15
             target: macos --debug
+            pr_only: true
+    if: github.event_name == 'pull_request' || !matrix.pr_only
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -85,11 +106,59 @@ jobs:
           channel: stable
           flutter-version: 3.47.3
           cache: true
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.PUB_CACHE }}
+          key: ${{ runner.os }}-pub-${{ hashFiles('pubspec.lock') }}
+          restore-keys: ${{ runner.os }}-pub-
+      - if: matrix.os == 'ubuntu-latest'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-
+      - if: matrix.os == 'macos-15'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: macos/Pods
+          key: macos-pods-${{ hashFiles('macos/Podfile.lock') }}
+          restore-keys: macos-pods-
       # Xcode 26's Swift rejects flutter_inappwebview_macos; 16.4 builds it.
       - if: runner.os == 'macOS'
         run: sudo xcode-select -s /Applications/Xcode_16.4.app
       - run: flutter pub get
       - run: flutter build ${{ matrix.target }}
+
+  # Fail fast on missing release secrets before spinning up four packaging runners.
+  release-config:
+    needs: check
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify release DART_DEFINES
+        env:
+          DART_DEFINES: ${{ secrets.DART_DEFINES }}
+        run: |
+          python3 - <<'PY'
+          import os
+          lines = os.environ.get('DART_DEFINES', '').splitlines()
+          values = dict(line.split('=', 1) for line in lines if '=' in line and not line.lstrip().startswith('#'))
+          host = values.get('RYBBIT_HOST', 'https://rybbit.clouderp.co.tz').strip().strip('"\'')
+          site = values.get('RYBBIT_SITE_ID', '').strip().strip('"\'')
+          if host != 'https://rybbit.clouderp.co.tz' or not site:
+              raise SystemExit('Release requires the production Rybbit host and a configured site ID')
+          print('Rybbit release configuration verified')
+          relay = values.get('PARTY_RELAY', '').strip().strip('"\'')
+          if relay != 'wss://aniview.ebrahim.co.tz':
+              raise SystemExit('Release requires PARTY_RELAY=wss://aniview.ebrahim.co.tz in DART_DEFINES')
+          print('Party relay configuration verified')
+          if not values.get('SUPPORT_HUB_KEY', '').strip().strip('"\''):
+              raise SystemExit('Release requires SUPPORT_HUB_KEY in DART_DEFINES, or Settings -> Feedback is hidden')
+          print('Support hub configuration verified')
+          PY
 
   # Linux isn't here: Ubuntu's runners have no WPE WebKit for flutter_inappwebview_linux, so tool/appimage_container.sh builds it in a Debian container on a machine with Docker.
   # Optional certification for a later publication. Test packages can be built first.
@@ -118,7 +187,7 @@ jobs:
   # The defines come from the DART_DEFINES secret (the contents of dart_defines.env).
   # With the beta input, every package is AniView Beta: its own app id, name and file names (AniView-Beta-*).
   package:
-    needs: check
+    needs: [check, release-config]
     if: github.event_name != 'pull_request'
     env:
       ANIVIEW_BETA: ${{ inputs.beta && '1' || '' }}
@@ -149,6 +218,28 @@ jobs:
           channel: stable
           flutter-version: 3.47.3
           cache: true
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.PUB_CACHE }}
+          key: ${{ runner.os }}-pub-${{ hashFiles('pubspec.lock') }}
+          restore-keys: ${{ runner.os }}-pub-
+      - if: matrix.target == 'macos' || matrix.target == 'ios'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ matrix.target }}/Pods
+          key: ${{ matrix.target }}-pods-${{ hashFiles('ios/Podfile.lock', 'macos/Podfile.lock') }}
+          restore-keys: ${{ matrix.target }}-pods-
+      - if: matrix.target == 'linux'
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+      - if: matrix.target == 'linux'
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: tool
+          file: tool/appimage.Dockerfile
+          tags: aniview-appimage
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
       # Xcode 26's Swift rejects flutter_inappwebview_macos; 16.4 builds it.
       - if: matrix.target == 'macos'
         run: sudo xcode-select -s /Applications/Xcode_16.4.app
@@ -156,25 +247,9 @@ jobs:
       - shell: bash
         run: |
           printf '%s\n' "$DART_DEFINES" > dart_defines.env
-          python3 - <<'PY'
-          from pathlib import Path
-          values = dict(line.split('=', 1) for line in Path('dart_defines.env').read_text().splitlines() if '=' in line and not line.lstrip().startswith('#'))
-          host = values.get('RYBBIT_HOST', 'https://rybbit.clouderp.co.tz').strip().strip('\"\'')
-          site = values.get('RYBBIT_SITE_ID', '').strip().strip('\"\'')
-          if host != 'https://rybbit.clouderp.co.tz' or not site:
-              raise SystemExit('Release requires the production Rybbit host and a configured site ID')
-          print('Rybbit release configuration verified')
-          relay = values.get('PARTY_RELAY', '').strip().strip('"\'')
-          if relay != 'wss://aniview.ebrahim.co.tz':
-              raise SystemExit('Release requires PARTY_RELAY=wss://aniview.ebrahim.co.tz in DART_DEFINES')
-          print('Party relay configuration verified')
-          if not values.get('SUPPORT_HUB_KEY', '').strip().strip('"\''):
-              raise SystemExit('Release requires SUPPORT_HUB_KEY in DART_DEFINES, or Settings → Feedback is hidden')
-          print('Support hub configuration verified')
-          PY
           if [ "${{ matrix.target }}" = ios ]; then exec bash tool/ios_ipa.sh; fi
           if [ "${{ matrix.target }}" = linux ]; then
-            exec bash tool/appimage_container.sh --dart-define=TOP_SITES="$(dart tool/top_sites.dart)" \
+            SKIP_DOCKER_BUILD=1 exec bash tool/appimage_container.sh --dart-define=TOP_SITES="$(dart tool/top_sites.dart)" \
               --dart-define-from-file=dart_defines.env ${ANIVIEW_BETA:+--dart-define=ANIVIEW_BETA=true}
           fi
           flutter build ${{ matrix.target }} --release --dart-define=TOP_SITES="$(dart tool/top_sites.dart)" --dart-define-from-file=dart_defines.env \
@@ -219,12 +294,20 @@ jobs:
         with:
           name: aniview-${{ matrix.target }}
           path: ${{ matrix.out }}
+          retention-days: 14
           if-no-files-found: error
 
   # Explicitly requested drafts only. This job never publishes or announces.
   draft:
-    needs: [check, ios, build, package]
-    if: github.event_name == 'workflow_dispatch' && inputs.prepare_draft
+    needs: [check, build, package, native-release-gate]
+    if: >-
+      always() &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.prepare_draft &&
+      needs.check.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.package.result == 'success' &&
+      (needs.native-release-gate.result == 'success' || needs.native-release-gate.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -252,10 +335,11 @@ jobs:
           import re
           from pathlib import Path
           text = Path('lib/changelog.dart').read_text()
-          entries = re.findall(r"title: '([^']*)',\s+body: '([^']*)'", text)
+          entries = re.findall(r"title: '((?:[^'\\]|\\.)*)',\s+body: '((?:[^'\\]|\\.)*)'", text)
           if not entries:
               raise SystemExit('No changelog entries found')
-          Path('notes.md').write_text('\n\n'.join(f'**{title}**\n{body}' for title, body in entries) + '\n')
+          unescape = lambda s: s.replace(r"\'", "'").replace(r'\"', '"')
+          Path('notes.md').write_text('\n\n'.join(f'**{unescape(t)}**\n{unescape(b)}' for t, b in entries) + '\n')
           PY
             gh release create "$tag" --draft --target "$EXPECTED_SHA" --title "AniView $version" --notes-file notes.md
           fi

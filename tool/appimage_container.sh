@@ -9,7 +9,9 @@ if command -v fvm >/dev/null; then host_flutter=(fvm flutter); else host_flutter
 flutter=$("${host_flutter[@]}" --version --machine | sed -n 's/.*"flutterRoot": *"\([^"]*\)".*/\1/p')
 test -d "$flutter"
 mkdir -p "${PUB_CACHE:-$HOME/.pub-cache}"
-docker build -t aniview-appimage -f tool/appimage.Dockerfile tool
+if [ "${SKIP_DOCKER_BUILD:-0}" != 1 ]; then
+  docker build -t aniview-appimage -f tool/appimage.Dockerfile tool
+fi
 docker run --rm --user "$(id -u):$(id -g)" ${ANIVIEW_BETA:+-e ANIVIEW_BETA="$ANIVIEW_BETA"} \
   -v "$PWD":/src:ro -v "$PWD":/out -v "$flutter":/flutter:ro -v "${PUB_CACHE:-$HOME/.pub-cache}":/pub-cache \
   aniview-appimage bash -euo pipefail -c '
