@@ -28,9 +28,6 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  PUB_CACHE: ${{ runner.temp }}/pub-cache
-
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -86,17 +83,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: apk --debug
-            pr_only: false
-          - os: windows-2022
-            target: windows --debug
-            pr_only: true
-          - os: macos-15
-            target: macos --debug
-            pr_only: true
-    if: github.event_name == 'pull_request' || !matrix.pr_only
+        # A job's `if` can't read its matrix, so the event picks the list.
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && '[
+            {"os": "ubuntu-latest", "target": "apk --debug"},
+            {"os": "windows-2022", "target": "windows --debug"},
+            {"os": "macos-15", "target": "macos --debug"}
+          ]' || '[{"os": "ubuntu-latest", "target": "apk --debug"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
