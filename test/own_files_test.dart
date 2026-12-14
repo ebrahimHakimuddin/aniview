@@ -177,6 +177,14 @@ void main() {
       expect(downloads.find(media, 10), isNotNull);
     });
 
+    test('loading again waits for what is still being saved', () async {
+      final file = video('${parent.path}/elsewhere/x.mkv');
+      downloads.store = _SlowStore(root);
+      await downloads.useFile(media, episodes[0], file.path);
+      await downloads.load();
+      expect(downloads.find(media, 9), isNotNull);
+    });
+
     test('a file elsewhere plays from there and is never deleted', () async {
       final file = video('${parent.path}/elsewhere/x.mkv');
       await downloads.useFile(media, episodes[0], file.path);
@@ -298,4 +306,15 @@ void main() {
       expect(downloads.items, isEmpty);
     });
   });
+}
+
+/// A disk that takes its time.
+class _SlowStore extends DownloadStore {
+  _SlowStore(super.root);
+
+  @override
+  Future<void> write(String json) async {
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    await super.write(json);
+  }
 }

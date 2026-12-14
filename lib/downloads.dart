@@ -492,6 +492,7 @@ class Downloads extends ChangeNotifier {
   Completer<void>? _activeDone;
   bool _running = false;
   Future<void> _saving = Future.value();
+  int _writes = 0; // the saves [_saving] still has to finish
   static const _notifications = MethodChannel('aniview/downloads');
 
   var _notifiedPercent = -1;
@@ -515,6 +516,8 @@ class Downloads extends ChangeNotifier {
   }
 
   Future<void> load() async {
+    // A save under way would otherwise be read over, and what it holds forgotten.
+    if (_writes > 0) await _saving;
     _root = await _chosenRoot();
     _store = DownloadStore(_root);
     try {
@@ -1023,7 +1026,8 @@ class Downloads extends ChangeNotifier {
     for (var attempt = 0; attempt < 2; attempt++) {
       final json = _encodeIndex(items);
       final write = _saving.then((_) async => _store.write(await json));
-      _saving = write.catchError((Object _) {});
+      _writes++;
+      _saving = write.catchError((Object _) {}).whenComplete(() => _writes--);
       try {
         await write;
         if (_indexWriteFailed) {
@@ -1109,6 +1113,7 @@ class Downloads extends ChangeNotifier {
     _notifyProgress();
     if (!save || storageError != null || _moving) return;
     final json = _encodeIndex(items);
+    _writes++;
     _saving = _saving.then((_) async {
       try {
         await _store.write(await json);
@@ -1119,6 +1124,8 @@ class Downloads extends ChangeNotifier {
           _indexWriteFailed = true;
         }
         notifyListeners();
+      } finally {
+        _writes--;
       }
     });
   }
