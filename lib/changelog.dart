@@ -6,7 +6,7 @@ import 'states.dart';
 import 'tv.dart';
 import 'ui.dart';
 
-const changelogVersion = '2.8.0';
+const changelogVersion = '2.8.0-beta.1';
 
 /// One change worth telling the person about: a short [title] and a sentence of [body].
 typedef ChangelogEntry = ({IconData icon, String title, String body});
@@ -35,12 +35,12 @@ const changelogHighlights = <ChangelogEntry>[
   (
     icon: Icons.unfold_more_rounded,
     title: 'Foldables',
-    body: 'Open or close the fold and the page stays where it was, laid out for the new screen.',
+    body: 'Open or close the fold and the page stays where it was, laid out for the new screen. On an iPhone Duo the menu sits under the clock.',
   ),
   (
     icon: Icons.bolt_rounded,
     title: 'Behind this season, and fixes',
-    body: 'A new Home row for airing shows you haven’t caught up on: switch it on in Settings’ home sections. Shows know their list status when reopened, See all scrolls on TV, and fullscreen on Windows covers the title bar.',
+    body: 'A new Home row for airing shows you haven’t caught up on: switch it on in Settings’ home sections. Shows know their list status when reopened, See all scrolls on TV, and on Windows fullscreen covers the whole screen and the video no longer flashes black. The app is also faster throughout.',
   ),
 ];
 
