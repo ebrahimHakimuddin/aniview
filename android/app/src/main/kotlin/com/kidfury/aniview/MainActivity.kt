@@ -27,6 +27,7 @@ class MainActivity : FlutterActivity() {
     private var voiceResult: MethodChannel.Result? = null
     private var folderResult: MethodChannel.Result? = null
     private var pendingApk: java.io.File? = null
+    private var pip: PictureInPicture? = null
 
     override fun onResume() {
         super.onResume()
@@ -57,6 +58,23 @@ class MainActivity : FlutterActivity() {
         if (resume != 0) tv?.invokeMethod("resume", resume)
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        pip?.onLeave()
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        // Closed rather than opened up again: the activity has already stopped.
+        val closed = !isInPictureInPictureMode && lifecycle.currentState == androidx.lifecycle.Lifecycle.State.CREATED
+        pip?.onChanged(isInPictureInPictureMode, closed)
+    }
+
+    override fun onDestroy() {
+        pip?.dispose()
+        super.onDestroy()
+    }
+
     /** The remote's search key, when Flutter leaves it unhandled: search in the app, not the system. */
     override fun onSearchRequested(): Boolean {
         tv?.invokeMethod("search", null)
@@ -69,6 +87,7 @@ class MainActivity : FlutterActivity() {
         // Media3's audio focus, headphones pause and wake locks, for a video that plays through mpv to upscale.
         MpvSession(this, flutterEngine.dartExecutor.binaryMessenger)
         Extensions(this, flutterEngine)
+        pip = PictureInPicture(this, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "aniview/downloads")
             .setMethodCallHandler { call, result ->
                 showDownload(

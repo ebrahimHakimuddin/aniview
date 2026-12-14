@@ -30,6 +30,7 @@ import 'notifications.dart';
 import 'sources.dart';
 import 'torrent.dart';
 import 'pairing.dart';
+import 'pip.dart';
 import 'party_transport.dart' show NostrTransport;
 import 'party.dart' show partyNameLength;
 import 'party_ui.dart' show partyRelays, relayProblem;
@@ -154,6 +155,10 @@ enum HomeSection {
     'Continue watching · This season',
     "Shows you're watching that are airing",
   ),
+  behind(
+    'Behind this season',
+    "Airing shows you're watching with episodes you haven't seen yet",
+  ),
   watching('Continue watching', 'The rest of your watching list'),
   planning('Plan to watch', 'Your planning list'),
   recent('Recently watched', 'Where you stopped, on this device'),
@@ -211,10 +216,28 @@ const pictureFits = {
   BoxFit.fill: 'Stretch',
 };
 
+/// The debrid services torrents play through, in the order they're tried (see `Debrid` in torrent.dart).
+enum DebridService {
+  torbox('TorBox', 'torbox_key'),
+  realDebrid('Real-Debrid', 'real_debrid_key'),
+  premiumize('Premiumize', 'premiumize_key'),
+  allDebrid('AllDebrid', 'alldebrid_key'),
+  debridLink('Debrid-Link', 'debrid_link_key');
+
+  const DebridService(this.label, this.setting);
+  final String label, setting;
+}
+
 /// User preferences; read synchronously after [load] runs at startup.
 class Settings {
   static late SharedPreferences _prefs;
   static bool _loaded = false;
+
+  // Settings kept as JSON that are read often, each with the saved text it was decoded from: another text (a setter
+  // ran, or [load] with other preferences) is decoded anew, so these can't go stale.
+  static (String?, double?, SubtitleAppearance)? _subtitleAppearance;
+  static (String?, Map<String, String>)? _groups;
+  static (String?, Map<String, dynamic>)? _remotes;
 
   static Future<void> load() async {
     _prefs = await SharedPreferences.getInstance();
@@ -300,6 +323,10 @@ class Settings {
   static bool get swipeGestures => _prefs.getBool('swipe_gestures') ?? false;
   static set swipeGestures(bool v) => _prefs.setBool('swipe_gestures', v);
 
+  /// The player in a small window over everything else (see `Pip`).
+  static bool get pip => _prefs.getBool('pip') ?? false;
+  static set pip(bool v) => _prefs.setBool('pip', v);
+
   static int get seekSeconds => _prefs.getInt('seek_seconds') ?? 10;
   static set seekSeconds(int v) => _prefs.setInt('seek_seconds', v);
 
@@ -345,11 +372,19 @@ class Settings {
 
   static SubtitleAppearance get subtitleAppearance {
     try {
-      final saved = jsonDecode(_prefs.getString('subtitle_appearance') ?? '{}');
-      return SubtitleAppearance.fromJson({
-        'size': _prefs.getDouble('subtitle_size') ?? 22,
+      final text = _prefs.getString('subtitle_appearance');
+      final size = _prefs.getDouble('subtitle_size');
+      if (_subtitleAppearance case (final from, final fromSize, final value)
+          when identical(from, text) && fromSize == size) {
+        return value;
+      }
+      final saved = jsonDecode(text ?? '{}');
+      final value = SubtitleAppearance.fromJson({
+        'size': size ?? 22,
         if (saved is Map) ...saved,
       });
+      _subtitleAppearance = (text, size, value);
+      return value;
     } catch (_) {
       return const SubtitleAppearance();
     }
@@ -473,19 +508,18 @@ class Settings {
       (_loaded ? _prefs.getBool('torrents') : null) ?? false;
   static set torrents(bool v) => _prefs.setBool('torrents', v);
 
-  /// Debrid API keys; a torrent plays through the first one that has it cached, else peer to peer. Empty is unset.
-  static String get torboxKey =>
-      (_loaded ? _prefs.getString('torbox_key') : null) ?? '';
-  static set torboxKey(String v) => _prefs.setString('torbox_key', v);
-  static String get realDebridKey =>
-      (_loaded ? _prefs.getString('real_debrid_key') : null) ?? '';
-  static set realDebridKey(String v) => _prefs.setString('real_debrid_key', v);
+  /// The API key saved for a debrid service; empty is unset. A torrent plays through the first one that has it
+  /// cached, else peer to peer.
+  static String debridKey(DebridService service) =>
+      (_loaded ? _prefs.getString(service.setting) : null) ?? '';
+  static void setDebridKey(DebridService service, String v) =>
+      _prefs.setString(service.setting, v);
 
   /// The release group whose torrent last played for each show (keyed by its AniList id), which torrent.dart ranks
   /// first for its other episodes. The most recent 200 shows.
   static String? torrentGroup(String show) => _torrentGroups[show];
   static void rememberTorrentGroup(String show, String group) {
-    final groups = _torrentGroups
+    final groups = {..._torrentGroups}
       ..remove(show)
       ..[show] = group;
     while (groups.length > 200) {
@@ -494,16 +528,20 @@ class Settings {
     _prefs.setString('torrent_groups', jsonEncode(groups));
   }
 
+  /// Shared between reads: copied before it's changed.
   static Map<String, String> get _torrentGroups {
-    try {
-      return {
-        ...(jsonDecode(
-          (_loaded ? _prefs.getString('torrent_groups') : null) ?? '{}',
-        ) as Map).cast<String, String>(),
-      };
-    } catch (_) {
-      return {};
+    final text = _loaded ? _prefs.getString('torrent_groups') : null;
+    if (_groups case (final from, final groups) when identical(from, text)) {
+      return groups;
     }
+    Map<String, String> groups;
+    try {
+      groups = {...(jsonDecode(text ?? '{}') as Map).cast<String, String>()};
+    } catch (_) {
+      groups = const {};
+    }
+    _groups = (text, groups);
+    return groups;
   }
 
   /// Whether the show's main button and the player's next episode pass over filler (see filler.dart).
@@ -550,6 +588,12 @@ class Settings {
         return id;
       })();
 
+  /// The user's own videos in the download folder they said not to play (see [Downloads.findOwnFiles]).
+  static List<String> get ignoredFiles =>
+      _prefs.getStringList('ignored_files') ?? const [];
+  static set ignoredFiles(List<String> v) =>
+      _prefs.setStringList('ignored_files', v);
+
   /// Keys of the phones paired as this TV's remote (base64).
   static List<String> get remoteKeys =>
       _prefs.getStringList('remote_keys') ?? const [];
@@ -557,8 +601,18 @@ class Settings {
       _prefs.setStringList('remote_keys', v);
 
   /// TVs this phone is a remote for: TV id → {key, name, address}.
-  static Map<String, dynamic> get tvRemotes =>
-      jsonDecode(_prefs.getString('tv_remotes') ?? '{}');
+  static Map<String, dynamic> get tvRemotes {
+    final text = _prefs.getString('tv_remotes');
+    final Map<String, dynamic> remotes;
+    if (_remotes case (final from, final known) when identical(from, text)) {
+      remotes = known;
+    } else {
+      remotes = jsonDecode(text ?? '{}') as Map<String, dynamic>;
+      _remotes = (text, remotes);
+    }
+    return {...remotes}; // the caller's own to change
+  }
+
   static set tvRemotes(Map<String, dynamic> v) =>
       _prefs.setString('tv_remotes', jsonEncode(v));
 

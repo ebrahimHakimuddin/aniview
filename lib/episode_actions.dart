@@ -2,15 +2,22 @@ import 'anilist.dart';
 import 'downloads.dart';
 import 'jellyfin.dart';
 import 'sources.dart';
+import 'tv.dart' show remoteOnly;
 
 /// Something a show page offers for one of its episodes (see [ShowEpisodes.actionsFor]).
 enum EpisodeAction {
   play,
+
+  /// Play it from the site though it's downloaded, as for the other audio.
+  stream,
   markWatched,
   markUnwatched,
   download,
   retryDownload,
   deleteDownload,
+
+  /// Play it from a video file the user already has.
+  useFile,
   discuss,
   select,
 }
@@ -39,9 +46,8 @@ class ShowEpisodes {
 
   Downloads get _downloads => Downloads.instance;
 
-  /// The download that plays [e] offline, in either audio (see [Downloads.toPlay]).
-  Download? _offline(Episode e) =>
-      _downloads.toPlay(media, e.number, dub: dub, online: false);
+  /// The download that plays [e], in either audio (see [Downloads.toPlay]).
+  Download? _offline(Episode e) => _downloads.toPlay(media, e.number, dub: dub);
 
   /// What the player gets: everything from a site, else only the downloaded episodes.
   late final List<Episode> playable = site != null
@@ -69,6 +75,7 @@ class ShowEpisodes {
     final download = _downloads.entry(media, e.number, dub);
     return [
       if (canPlay(e)) EpisodeAction.play,
+      if (site != null && _offline(e) != null) EpisodeAction.stream,
       if (signedIn)
         watched ? EpisodeAction.markUnwatched : EpisodeAction.markWatched,
       if (site != null && download == null) EpisodeAction.download,
@@ -76,13 +83,24 @@ class ShowEpisodes {
       if (site != null && download?.status == DownloadStatus.failed)
         EpisodeAction.retryDownload,
       if (download?.status == DownloadStatus.done) EpisodeAction.deleteDownload,
+      // No picking files with a remote.
+      if (!remoteOnly && DownloadQueue.needsDownload(download))
+        EpisodeAction.useFile,
       if (Show(media).onAniList) EpisodeAction.discuss,
       EpisodeAction.select,
     ];
   }
 
+  /// What [action] is called for [e]: an episode played from the user's own file isn't a download to delete.
+  String labelFor(EpisodeAction action, Episode e) =>
+      action == EpisodeAction.deleteDownload &&
+          _downloads.entry(media, e.number, dub)?.ownFile == true
+      ? 'Stop using your file'
+      : label(action);
+
   String label(EpisodeAction action) => switch (action) {
     EpisodeAction.play => 'Play',
+    EpisodeAction.stream => 'Stream ${dub ? 'dub' : 'sub'} instead',
     EpisodeAction.markWatched => 'Mark watched up to here',
     EpisodeAction.markUnwatched => 'Mark as unwatched',
     // Jellyfin keeps the file with all its audio.
@@ -90,6 +108,7 @@ class ShowEpisodes {
       site is Jellyfin ? 'Download' : 'Download ${dub ? 'dub' : 'sub'}',
     EpisodeAction.retryDownload => 'Retry download',
     EpisodeAction.deleteDownload => 'Delete download',
+    EpisodeAction.useFile => 'Play a file I have…',
     EpisodeAction.discuss => 'Discussion',
     EpisodeAction.select => 'Select',
   };

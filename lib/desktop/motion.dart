@@ -47,12 +47,10 @@ class _RevealState extends State<Reveal> {
       duration: Duration(milliseconds: total),
       curve: Interval(delay / total, 1, curve: deskEaseOut),
       child: widget.child,
-      builder: (context, t, child) => Opacity(
-        opacity: t,
-        child: Transform.translate(
-          offset: Offset(0, (1 - t) * 8),
-          child: child,
-        ),
+      // The translate outside the opacity, which is a repaint boundary: moving it reuses the child's recorded layer.
+      builder: (context, t, child) => Transform.translate(
+        offset: Offset(0, (1 - t) * 8),
+        child: Opacity(opacity: t, child: child),
       ),
     );
   }
@@ -93,22 +91,57 @@ class DeskPageTransitions extends PageTransitionsBuilder {
     Widget child,
   ) {
     if (MediaQuery.disableAnimationsOf(context)) return child;
-    final eased = CurvedAnimation(
-      parent: animation,
-      curve: deskEaseOut,
-      reverseCurve: deskEaseOut.flipped,
-    );
-    return FadeTransition(
-      opacity: eased,
-      child: SlideTransition(
-        position: Tween(
-          begin: const Offset(0, .014),
-          end: Offset.zero,
-        ).animate(eased),
-        child: child,
-      ),
-    );
+    return _DeskTransition(animation, child: child);
   }
+}
+
+/// Owns the page's eased animation: made in [DeskPageTransitions.buildTransitions], each of the page's rebuilds left
+/// another one listening to the route.
+class _DeskTransition extends StatefulWidget {
+  const _DeskTransition(this.animation, {required this.child});
+
+  final Animation<double> animation;
+  final Widget child;
+
+  @override
+  State<_DeskTransition> createState() => _DeskTransitionState();
+}
+
+class _DeskTransitionState extends State<_DeskTransition> {
+  late CurvedAnimation _eased = _ease();
+
+  // Not a CurveTween, which has no reverse curve: pages would start leaving slowly.
+  CurvedAnimation _ease() => CurvedAnimation(
+    parent: widget.animation,
+    curve: deskEaseOut,
+    reverseCurve: deskEaseOut.flipped,
+  );
+
+  @override
+  void didUpdateWidget(_DeskTransition old) {
+    super.didUpdateWidget(old);
+    if (old.animation != widget.animation) {
+      _eased.dispose();
+      _eased = _ease();
+    }
+  }
+
+  @override
+  void dispose() {
+    _eased.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FadeTransition(
+    opacity: _eased,
+    child: SlideTransition(
+      position: _eased.drive(
+        Tween(begin: const Offset(0, .014), end: Offset.zero),
+      ),
+      child: RepaintBoundary(child: widget.child),
+    ),
+  );
 }
 
 /// A [FutureBuilder] whose placeholder crossfades into what loaded, instead of the content popping in.

@@ -4,11 +4,10 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
-import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'desktop/sign_in.dart';
-import 'net.dart' show decodeJson, patience;
+import 'net.dart' show apiClient, decodeJson, inBatches, patience;
 import 'pairing.dart';
 import 'platform.dart';
 import 'settings.dart' show Settings, TitleLanguage;
@@ -49,7 +48,7 @@ extension type const Show(Map raw) {
 
   /// Whether [other] is the same show, by AniList id or, when one side lacks it, MyAnimeList id.
   bool sameAs(Map other) =>
-      raw['id'] == other['id'] ||
+      (raw['id'] != null && raw['id'] == other['id']) ||
       (raw['idMal'] != null && raw['idMal'] == other['idMal']);
   String get title => titleOf(raw);
   String? get cover => raw['coverImage']?['extraLarge'];
@@ -72,6 +71,12 @@ extension type const Show(Map raw) {
     final next = raw['nextAiringEpisode']?['episode'] as int?;
     return episodes ?? (next == null ? null : next - 1);
   }
+
+  /// The newest episode out, for one still airing too (where [aired] may be the full count); null when unknown.
+  int? get newestOut => switch (raw['nextAiringEpisode']?['episode']) {
+    final int next => next - 1,
+    _ => raw['status'] == 'FINISHED' ? episodes : null,
+  };
 
   /// Whether it's on the user's AniList list, and their entry's status and episodes watched there.
   bool get inList => raw['mediaListEntry'] != null;
@@ -150,6 +155,9 @@ class AniList {
   static String? token;
   static Map<String, dynamic>? _viewer;
 
+  /// [viewer] being asked, and the token it's asked with.
+  static (String, Future<Map<String, dynamic>?>)? _viewerLoad;
+
   static bool get usable => clientId.isNotEmpty;
 
   static Future<void> load() async {
@@ -195,7 +203,7 @@ class AniList {
 
   static Future<void> useToken(String value) async {
     token = value;
-    _viewer = null;
+    _viewer = _viewerLoad = null;
     await (await SharedPreferences.getInstance()).setString(
       'anilist_token',
       value,
@@ -204,7 +212,7 @@ class AniList {
 
   static Future<void> logout() async {
     token = null;
-    _viewer = null;
+    _viewer = _viewerLoad = null;
     await (await SharedPreferences.getInstance()).remove('anilist_token');
   }
 
@@ -221,7 +229,7 @@ class AniList {
     Map<String, dynamic> variables = const {},
   ]) async {
     if (transport != null) return transport!(query, variables);
-    final res = await http
+    final res = await apiClient
         .post(
           Uri.parse('https://graphql.anilist.co'),
           headers: {
@@ -245,17 +253,47 @@ class AniList {
       if (res.statusCode == 401 || message.contains('Invalid token')) {
         await logout();
       }
-      throw Exception(message);
+      // A refused post says only "validation"; which field, and why, is beside it.
+      throw Exception(switch (errors.first['validation']) {
+        final Map fields when fields.isNotEmpty =>
+          fields.values.expand((v) => v is List ? v : [v]).join(' '),
+        _ => message,
+      });
     }
     return body['data'] as Map<String, dynamic>;
   }
 
   static Future<Map<String, dynamic>?> viewer() async {
+    final token = AniList.token;
     if (token == null) return null;
-    return _viewer ??= (await query(
-      'query{Viewer{id name avatar{large}}}',
-    ))['Viewer'];
+    if (_viewer case final known?) return known;
+    if (_viewerLoad case (final asked, final answer) when asked == token) {
+      return answer;
+    }
+    final load = (
+      token,
+      query('query{Viewer{id name avatar{large}}}')
+          .then((data) => data['Viewer'] as Map<String, dynamic>?),
+    );
+    _viewerLoad = load;
+    try {
+      final viewer = await load.$2;
+      // Not once signed out, or in to another account, meanwhile.
+      if (_viewerLoad == load) _viewer = viewer;
+      return viewer;
+    } finally {
+      if (_viewerLoad == load) _viewerLoad = null;
+    }
   }
+
+  /// How many requests a long answer is asked for with at a time.
+  static const _atOnce = 3;
+
+  /// [ids] in the 50s AniList answers a request.
+  static List<List<int>> _fifties(List<int> ids) => [
+    for (var i = 0; i < ids.length; i += 50)
+      ids.sublist(i, min(i + 50, ids.length)),
+  ];
 
   /// Your anime totals ({count, episodesWatched, minutesWatched, statuses: [{status, count}]}) and the days
   /// you updated your list ({date, amount}); null signed out.
@@ -287,19 +325,19 @@ class AniList {
 
   /// The AniList ids of shows by their MyAnimeList ids, 50 to a request; ones AniList doesn't have are left out.
   static Future<Map<int, int>> idsByMal(List<int> malIds) async {
-    final ids = <int, int>{};
-    for (var i = 0; i < malIds.length; i += 50) {
-      final page =
-          (await query(
-                r'query($m:[Int]){Page(perPage:50){media(idMal_in:$m,type:ANIME){id idMal}}}',
-                {'m': malIds.sublist(i, min(i + 50, malIds.length))},
-              ))['Page']['media']
-              as List;
-      for (final m in page) {
-        ids[m['idMal'] as int] = m['id'] as int;
-      }
-    }
-    return ids;
+    final pages = await inBatches(
+      _fifties(malIds),
+      _atOnce,
+      (ids) => query(
+        r'query($m:[Int]){Page(perPage:50){media(idMal_in:$m,type:ANIME){id idMal}}}',
+        {'m': ids},
+      ),
+    );
+    return {
+      for (final data in pages)
+        for (final m in data['Page']['media'] as List)
+          m['idMal'] as int: m['id'] as int,
+    };
   }
 
   /// AniList season name and year for today (WINTER = Jan–Mar, SPRING, SUMMER, FALL).
@@ -370,24 +408,54 @@ class AniList {
 
   /// The show's episode discussions (AniList's Release Discussion category), newest first; kept for the session.
   // ponytail: the newest 150, so a long runner's oldest episodes find none; page further if that matters
-  static Future<List> releaseThreads(int mediaId) =>
-      _releaseThreads[mediaId] ??=
-          () async {
-            final all = [];
-            for (var page = 1; page <= 3; page++) {
-              final data = (await query(
-                r'query($id:Int,$page:Int){Page(page:$page,perPage:50){pageInfo{hasNextPage} '
-                r'threads(mediaCategoryId:$id,categoryId:5,sort:[CREATED_AT_DESC]){id title replyCount repliedAt}}}',
-                {'id': mediaId, 'page': page},
-              ))['Page'];
-              all.addAll(data['threads']);
-              if (data['pageInfo']['hasNextPage'] != true) break;
-            }
-            return all;
-          }().catchError((Object e) {
-            _releaseThreads.remove(mediaId); // try again next time
-            throw e;
-          });
+  /// Asked again when [fresh].
+  static Future<List> releaseThreads(int mediaId, {bool fresh = false}) {
+    if (fresh) _releaseThreads.remove(mediaId);
+    return _releaseThreads[mediaId] ??=
+        () async {
+          final all = [];
+          for (var page = 1; page <= 3; page++) {
+            final data = (await query(
+              r'query($id:Int,$page:Int){Page(page:$page,perPage:50){pageInfo{hasNextPage} '
+              r'threads(mediaCategoryId:$id,categoryId:5,sort:[CREATED_AT_DESC]){id title replyCount repliedAt}}}',
+              {'id': mediaId, 'page': page},
+            ))['Page'];
+            all.addAll(data['threads']);
+            if (data['pageInfo']['hasNextPage'] != true) break;
+          }
+          return all;
+        }().catchError((Object e) {
+          _releaseThreads.remove(mediaId); // try again next time
+          throw e;
+        });
+  }
+
+  /// What [threadId] opens with: {body, createdAt, user}.
+  static Future<Map> threadOpening(int threadId) async => (await query(
+    r'query($id:Int){Thread(id:$id){body createdAt user{name avatar{medium}}}}',
+    {'id': threadId},
+  ))['Thread'];
+
+  /// Starts an anime episode's discussion named [title], opening with [text], where AniList keeps them (Anime and
+  /// Release Discussion); returns the new thread.
+  static Future<Map> startDiscussion(
+    int mediaId,
+    String title,
+    String text,
+  ) async {
+    final data = await query(
+      r'mutation($title:String,$text:String,$media:[Int]){'
+      r'SaveThread(title:$title,body:$text,categories:[1,5],mediaCategories:$media){'
+      r'id title body createdAt replyCount repliedAt user{name avatar{medium}}}}',
+      {
+        'title': title,
+        'text': text,
+        'media': [mediaId],
+      },
+    );
+    _releaseThreads.remove(mediaId); // it's on the list now
+    return data['SaveThread'];
+  }
 
   static const _comment =
       'id comment likeCount isLiked createdAt user{name avatar{medium}} childComments';
@@ -455,18 +523,19 @@ class AniList {
 
   /// The shows with AniList [ids], in that order, 50 to a request; ones AniList doesn't have are left out.
   static Future<List<Map>> byIds(List<int> ids) async {
-    final found = <int, Map>{};
-    for (var i = 0; i < ids.length; i += 50) {
-      for (final m
-          in (await query(
-                r'query($ids:[Int]){Page(perPage:50){media(id_in:$ids,type:ANIME){'
-                '$_media}}}',
-                {'ids': ids.sublist(i, min(i + 50, ids.length))},
-              ))['Page']['media']
-              as List) {
-        found[m['id'] as int] = m;
-      }
-    }
+    final pages = await inBatches(
+      _fifties(ids),
+      _atOnce,
+      (ids) => query(
+        r'query($ids:[Int]){Page(perPage:50){media(id_in:$ids,type:ANIME){'
+        '$_media}}}',
+        {'ids': ids},
+      ),
+    );
+    final found = <int, Map>{
+      for (final data in pages)
+        for (final m in data['Page']['media'] as List) m['id'] as int: m,
+    };
     return [for (final id in ids) ?found[id]];
   }
 
@@ -527,6 +596,7 @@ class AniList {
     final now = DateTime.now();
     final today =
         DateTime(now.year, now.month, now.day).millisecondsSinceEpoch ~/ 1000;
+    final unique = ids.toSet().toList();
     final out = <Map>[];
     for (var page = 1; page <= 6; page++) {
       final data = (await query(
@@ -534,7 +604,7 @@ class AniList {
         r'airingSchedules(mediaId_in:$ids,airingAt_greater:$from,airingAt_lesser:$to,sort:TIME){episode airingAt '
         'media{$_media}}}}',
         {
-          'ids': ids.toSet().toList(),
+          'ids': unique,
           'from': now.millisecondsSinceEpoch ~/ 1000 - 7 * 24 * 3600,
           'to': today + 7 * 24 * 3600,
           'page': page,
@@ -554,13 +624,20 @@ class AniList {
     final from = DateTime(now.year, now.month, now.day);
     final to = from.add(const Duration(days: 7));
     final out = <Map>[];
+    Future<Map<String, dynamic>> ask(int page) => query(
+      r'query($p:Int){Page(page:$p,perPage:50){pageInfo{hasNextPage} media(type:ANIME,status:RELEASING,'
+      r'isAdult:false,sort:POPULARITY_DESC){airingSchedule(notYetAired:true,perPage:8){nodes{episode airingAt}} '
+      '$_media}}}',
+      {'p': page},
+    );
+    final asked = <Future<Map<String, dynamic>>>[];
     for (var page = 1; page <= pages; page++) {
-      final data = (await query(
-        r'query($p:Int){Page(page:$p,perPage:50){pageInfo{hasNextPage} media(type:ANIME,status:RELEASING,'
-        r'isAdult:false,sort:POPULARITY_DESC){airingSchedule(notYetAired:true,perPage:8){nodes{episode airingAt}} '
-        '$_media}}}',
-        {'p': page},
-      ))['Page'];
+      // The pages after the first are nearly always there, so they're asked for alongside it. One that fails only
+      // matters once it's reached.
+      while (asked.length < pages && asked.length < page - 1 + _atOnce) {
+        asked.add(ask(asked.length + 1)..ignore());
+      }
+      final data = (await asked[page - 1])['Page'];
       for (final media in data['media'] as List) {
         for (final s in media['airingSchedule']['nodes'] as List) {
           final at = DateTime.fromMillisecondsSinceEpoch(
@@ -615,11 +692,12 @@ class AniList {
     ];
   }
 
-  static Future<int> progressOf(int mediaId) async =>
-      (await query(r'query($id:Int){Media(id:$id){mediaListEntry{progress}}}', {
-        'id': mediaId,
-      }))['Media']['mediaListEntry']?['progress'] ??
-      0;
+  /// The signed-in user's list entry ({status, progress}) for a show; null when it isn't on their list.
+  static Future<Map<String, dynamic>?> entryOf(int mediaId) async =>
+      (await query(
+        r'query($id:Int){Media(id:$id){mediaListEntry{status progress}}}',
+        {'id': mediaId},
+      ))['Media']['mediaListEntry'];
 
   /// Sets a show's list status and progress (adds it to the list if needed); returns the saved entry.
   static Future<Map<String, dynamic>> saveEntry(

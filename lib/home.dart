@@ -84,7 +84,6 @@ class _HomeScreenState extends State<HomeScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    feed.addListener(() => setState(() {}));
     Analytics.screen('/', title: 'Home');
     _syncPending();
     _scheduleNotifications();
@@ -359,23 +358,26 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  Widget get _releaseBell => FutureBuilder(
-    future: feed.released,
-    builder: (context, snap) {
-      final unseen = (snap.data ?? const <Map>[])
-          .where((e) => (e['airingAt'] as int) > Settings.releaseSeenAt)
-          .length;
-      return Badge(
-        isLabelVisible: unseen > 0,
-        label: Text('$unseen'),
-        child: IconButton(
+  Widget get _releaseBell => _fed(
+    () => FutureBuilder(
+      future: feed.released,
+      builder: (context, snap) {
+        final unseen = (snap.data ?? const <Map>[])
+            .where((e) => (e['airingAt'] as int) > Settings.releaseSeenAt)
+            .length;
+        return IconButton(
           tooltip: 'Recent episode releases',
           onPressed: _showReleases,
           iconSize: 28,
-          icon: const Icon(Icons.notifications_none_rounded),
-        ),
-      );
-    },
+          // On the bell itself, not the corner of its 48dp button.
+          icon: Badge(
+            isLabelVisible: unseen > 0,
+            label: Text('$unseen'),
+            child: const Icon(Icons.notifications_none_rounded),
+          ),
+        );
+      },
+    ),
   );
 
   Widget get _randomButton => RandomButton(
@@ -457,36 +459,48 @@ class _HomeScreenState extends State<HomeScreen>
     if (!MediaQuery.disableAnimationsOf(context)) _tabIn.forward(from: 0);
   }
 
+  /// What reads [feed], built again on its own as the feed changes, rather than with the navigation and every page.
+  Widget _fed(Widget Function() build) =>
+      ListenableBuilder(listenable: feed, builder: (_, _) => build());
+
   Widget _page(int i) => switch (_pages[i]) {
-    _Page.home => _HomeFeed(
-      feed,
-      actions: [_randomButton, _remoteButton, _downloadsButton, _releaseBell],
-      wordmark: _wordmark,
-      onRefresh: _refresh,
-      onReload: _reloadLists,
-      onSignIn: _signIn,
-      onFind: () => _select(_searchTab),
+    _Page.home => _fed(
+      () => _HomeFeed(
+        feed,
+        actions: [_randomButton, _remoteButton, _downloadsButton, _releaseBell],
+        wordmark: _wordmark,
+        onRefresh: _refresh,
+        onReload: _reloadLists,
+        onSignIn: _signIn,
+        onFind: () => _select(_searchTab),
+      ),
     ),
-    _Page.schedule => ScheduleScreen(
-      schedule: feed.schedule,
-      allSchedule: feed.allSchedule,
-      onRefresh: _refresh,
-      onChanged: _reloadLists,
+    _Page.schedule => _fed(
+      () => ScheduleScreen(
+        schedule: feed.schedule,
+        allSchedule: feed.allSchedule,
+        onRefresh: _refresh,
+        onChanged: _reloadLists,
+      ),
     ),
     _Page.search => const SearchScreen(),
-    _Page.list => MyListScreen(
-      lists: feed.library,
-      onRefresh: _refresh,
-      onChanged: _reloadLists,
-      onSignIn: _signIn,
+    _Page.list => _fed(
+      () => MyListScreen(
+        lists: feed.library,
+        onRefresh: _refresh,
+        onChanged: _reloadLists,
+        onSignIn: _signIn,
+      ),
     ),
-    _Page.me => _MeScreen(
-      feed,
-      onJoinParty: _joinParty,
-      onRefresh: _refresh,
-      onReload: _reloadLists,
-      onSignIn: _signIn,
-      onHome: () => _select(0),
+    _Page.me => _fed(
+      () => _MeScreen(
+        feed,
+        onJoinParty: _joinParty,
+        onRefresh: _refresh,
+        onReload: _reloadLists,
+        onSignIn: _signIn,
+        onHome: () => _select(0),
+      ),
     ),
   };
 
@@ -530,47 +544,86 @@ class _HomeScreenState extends State<HomeScreen>
       onPopInvokedWithResult: (didPop, _) => didPop ? null : _select(0),
       child: LayoutBuilder(
         builder: (context, box) {
-          if (box.maxWidth >= 600) {
-            return Scaffold(
-              body: Row(
-                children: [
-                  SafeArea(
-                    right: false,
-                    child: NavigationRail(
-                      selectedIndex: tab,
-                      onDestinationSelected: _select,
-                      groupAlignment: 0,
-                      destinations: [
-                        for (final (icon, selected, label) in [
-                          for (final p in _pages) p.destination,
-                        ])
-                          NavigationRailDestination(
-                            icon: Icon(icon),
-                            selectedIcon: Icon(selected),
-                            label: Text(label),
-                          ),
-                      ],
-                    ),
-                  ),
-                  Expanded(child: _stack),
-                ],
-              ),
-            );
-          }
+          final wide = box.maxWidth >= 600;
+          final clock = clockStrip(MediaQuery.paddingOf(context));
+          // One tree for both, so opening or closing a fold moves the navigation and keeps the pages as they are.
           return Scaffold(
             // Pages scroll on behind the navigation pill.
             extendBody: true,
-            body: _stack,
-            bottomNavigationBar: FloatingNav(
-              destinations: [for (final p in _pages) p.destination],
-              selected: tab,
-              onSelect: _select,
+            // The scaffold tells what is in it how much the pill covers: read from out here, a page wouldn't know.
+            body: Builder(
+              builder: (context) => Row(
+                children: [
+                  if (clock == null && wide)
+                    SafeArea(right: false, child: _rail()),
+                  if (clock != null && clock.left) _clockRail(clock),
+                  Expanded(
+                    key: const ValueKey('pages'),
+                    child: MediaQuery.removePadding(
+                      context: context,
+                      // The rail is already clear of it.
+                      removeLeft: clock?.left ?? wide,
+                      removeRight: clock?.left == false,
+                      child: _stack,
+                    ),
+                  ),
+                  if (clock != null && !clock.left) _clockRail(clock),
+                ],
+              ),
             ),
+            bottomNavigationBar: wide || clock != null
+                ? null
+                : FloatingNav(
+                    destinations: [for (final p in _pages) p.destination],
+                    selected: tab,
+                    onSelect: _select,
+                  ),
           );
         },
       ),
     );
   }
+
+  /// The navigation down a side of the page.
+  Widget _rail({double? width}) => NavigationRail(
+    selectedIndex: tab,
+    onDestinationSelected: _select,
+    groupAlignment: 0,
+    minWidth: width,
+    // An unfolded phone on its side with the keyboard up is too short for all of them.
+    scrollable: true,
+    destinations: [
+      for (final (icon, selected, label) in [
+        for (final p in _pages) p.destination,
+      ])
+        NavigationRailDestination(
+          icon: Icon(icon),
+          selectedIcon: Icon(selected),
+          label: Text(label),
+        ),
+    ],
+  );
+
+  /// The navigation in an iPhone Duo's [clockStrip], under the clock: it stays put as the phone opens and closes.
+  Widget _clockRail(({bool left, double width}) clock) => Builder(
+    builder: (context) => Padding(
+      padding: EdgeInsets.only(
+        top: clockHeight,
+        // The clock is this much nearer the page than the edge.
+        left: clock.left ? 12 : 0,
+        right: clock.left ? 0 : 12,
+        bottom: MediaQuery.paddingOf(context).bottom,
+      ),
+      child: MediaQuery.removePadding(
+        context: context,
+        removeLeft: true,
+        removeTop: true,
+        removeRight: true,
+        removeBottom: true,
+        child: _rail(width: clock.width - 12),
+      ),
+    ),
+  );
 
   /// Desktop: its own shell (lib/desktop), made for a mouse, a keyboard and a window.
   Widget _desktop() => DeskShell(
@@ -700,14 +753,16 @@ class _HomeScreenState extends State<HomeScreen>
                 canRequestFocus: false,
                 skipTraversal: true,
                 onKeyEvent: _drawerKey,
-                child: FutureBuilder(
-                  future: feed.viewer,
-                  builder: (context, snap) => _TvDrawer(
-                    open: open,
-                    selected: tab,
-                    focusNodes: _drawer,
-                    avatar: snap.data?['avatar']?['large'] as String?,
-                    onSelect: _tvSelect,
+                child: _fed(
+                  () => FutureBuilder(
+                    future: feed.viewer,
+                    builder: (context, snap) => _TvDrawer(
+                      open: open,
+                      selected: tab,
+                      focusNodes: _drawer,
+                      avatar: snap.data?['avatar']?['large'] as String?,
+                      onSelect: _tvSelect,
+                    ),
                   ),
                 ),
               ),
@@ -932,32 +987,37 @@ class _HomeFeed extends StatelessWidget {
   Widget _feed(BuildContext context) => FutureBuilder(
     future: feed.trending,
     builder: (context, snap) {
-      final offline = snap.hasError && _downloaded.isNotEmpty;
+      final downloaded = snap.hasError ? _downloaded : const <Map>[];
+      final offline = downloaded.isNotEmpty;
       final rows = <Widget>[
         // Offline: go straight to what can play.
         if (offline) ...[
           _OfflineBanner(onRetry: onRefresh),
           _recentlyWatched(),
-          MediaRow('Downloaded', _downloaded, onBack: onReload),
+          MediaRow('Downloaded', downloaded, onBack: onReload),
         ] else
           for (final (section, shown) in Settings.homeSections)
             if (shown && !(isTv && section == HomeSection.featured))
               _section(context, section, snap),
       ];
-      return isTv ? _tv(context, snap, rows) : _phone(context, snap, rows);
+      return isTv
+          ? _tv(context, snap, rows, offline: offline)
+          : _phone(context, snap, rows, offline: offline);
     },
   );
 
   Widget _phone(
     BuildContext context,
     AsyncSnapshot<List> snap,
-    List<Widget> rows,
-  ) {
+    List<Widget> rows, {
+    required bool offline,
+  }) {
     final featured =
         Settings.homeSections.contains((HomeSection.featured, true)) &&
-        !(snap.hasError && _downloaded.isNotEmpty);
+        !offline;
     final page = context;
     return Scaffold(
+      floatingActionButtonLocation: const EndFloat(),
       floatingActionButton: FutureBuilder(
         future: feed.history,
         builder: (context, snap) {
@@ -1026,15 +1086,20 @@ class _HomeFeed extends StatelessWidget {
   Widget _tv(
     BuildContext context,
     AsyncSnapshot<List> snap,
-    List<Widget> rows,
-  ) {
+    List<Widget> rows, {
+    required bool offline,
+  }) {
     final height = MediaQuery.sizeOf(context).height;
     // The first row's card takes focus by itself, but the first row in the settings may be one with nothing in it
     // (no new episodes, signed out): then the first card there is gets it, so the remote works from the start.
     if (snap.hasData || snap.hasError) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         final focused = FocusManager.instance.primaryFocus;
-        if (context.mounted && (focused == null || focused is FocusScopeNode)) {
+        // Only while Home is on top: a page just opened over it (See all) also has nothing focused yet, and taking
+        // the focus back from under it left the remote moving around Home, unseen, with that page stuck.
+        if (context.mounted &&
+            !Navigator.of(context).canPop() &&
+            (focused == null || focused is FocusScopeNode)) {
           FocusScope.of(context).nextFocus();
         }
       });
@@ -1065,7 +1130,7 @@ class _HomeFeed extends StatelessWidget {
                 builder: (context, box) => ListView(
                   padding: EdgeInsets.only(bottom: box.maxHeight),
                   children: [
-                    if (snap.hasError && _downloaded.isEmpty)
+                    if (snap.hasError && !offline)
                       ErrorState(
                         snap.error!,
                         compact: true,
@@ -1150,6 +1215,32 @@ class _HomeFeed extends StatelessWidget {
                   autofocus: first,
                   onBack: onReload,
                 );
+        },
+      ),
+      HomeSection.behind when Tracker.signedIn => FutureBuilder(
+        future: feed.lists,
+        builder: (context, snap) {
+          final current = snap.data?['CURRENT'] ?? const [];
+          final season = AniList.currentSeason;
+          return FutureBuilder(
+            future: needsReleased(current, season) ? feed.released : null,
+            builder: (context, released) {
+              final behind = behindOn(
+                current,
+                released.data ?? const [],
+                season: season,
+              );
+              return behind.isEmpty
+                  ? const SizedBox.shrink()
+                  : MediaRow(
+                      section.label,
+                      [for (final b in behind) b.media],
+                      autofocus: first,
+                      onBack: onReload,
+                      subtitles: [for (final b in behind) behindLabel(b)],
+                    );
+            },
+          );
         },
       ),
       HomeSection.watching when !Tracker.signedIn => _SignInCard(
@@ -1517,17 +1608,7 @@ class _FeaturedPage extends StatelessWidget {
                   child: child,
                 );
               },
-              // Starting under the pinned header, whose solid band would hide the top of the art (often a face).
-              child: Padding(
-                padding: EdgeInsets.only(
-                  top: MediaQuery.paddingOf(context).top + kToolbarHeight,
-                ),
-                child: Artwork(
-                  Show(media).cover,
-                  color: Show(media).color,
-                  alignment: Alignment.topCenter,
-                ),
-              ),
+              child: KeyArt(media),
             ),
           ),
           DecoratedBox(decoration: keyArtFade),

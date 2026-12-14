@@ -54,12 +54,7 @@ class PlaybackSession {
   }) : downloaded =
            downloaded ??
            ((e) {
-             final d = Downloads.instance.toPlay(
-               media,
-               e.number,
-               dub: dub,
-               online: fetch != null,
-             );
+             final d = Downloads.instance.toPlay(media, e.number, dub: dub);
              return d == null ? null : Downloads.instance.streamFor(d);
            });
 

@@ -1,7 +1,7 @@
 name: aniview
 description: "AniView: watch and track anime with AniList or MyAnimeList."
 publish_to: 'none'
-version: 2.7.0+38
+version: 2.8.0-beta.1+39
 
 environment:
   sdk: ^3.13.3
@@ -21,7 +21,10 @@ dependencies:
   media_kit_libs_linux: ^1.2.1
   media_kit_libs_macos_video: ^1.1.4
   media_kit_libs_windows_video: ^1.0.11
-  media_kit_video: ^2.0.1
+  # 2.0.1 with Windows' black flashes fixed: see windows/angle_surface_manager.h there. Back to pub.dev's once
+  # https://github.com/media-kit/media-kit/issues/1489 is closed.
+  media_kit_video:
+    path: third_party/media_kit_video
   package_info_plus: ^10.2.2
   path: ^1.9.1
   path_provider: ^2.1.6

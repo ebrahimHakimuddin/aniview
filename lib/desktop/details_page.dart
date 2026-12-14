@@ -51,6 +51,12 @@ extension _DeskDetails on _DetailsScreenState {
             // top, then hold there (and scroll on their own, if they're taller than the window).
             const sideWidth = 320.0, gap = 32.0;
             final bannerEnd = _deskHeroHeight() + 24;
+            // Built with the page, not as it scrolls: only where it sits follows the scroll. In a layer of its own, so
+            // moving it doesn't paint it again.
+            final side = SingleChildScrollView(
+              padding: const EdgeInsets.only(bottom: 32),
+              child: RepaintBoundary(child: _deskSide(text)),
+            );
             return Stack(
               children: [
                 CustomScrollView(
@@ -71,29 +77,24 @@ extension _DeskDetails on _DetailsScreenState {
                   ],
                 ),
                 Positioned.fill(
-                  child: ListenableBuilder(
+                  // Once at the top it holds still, and nothing is built or laid out as the episodes scroll on. Its
+                  // height follows the space under the banner: one that ran off the window would hide its own end.
+                  child: Watch(
                     listenable: scroll,
-                    // Built with the page, not on every scroll frame: only where it sits follows the scroll.
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.only(bottom: 32),
-                      child: _deskSide(text),
-                    ),
-                    builder: (context, side) {
-                      final top =
-                          (bannerEnd - (scroll.hasClients ? scroll.offset : 0))
-                              .clamp(16.0, box.maxHeight);
-                      return Align(
-                        alignment: Alignment.topLeft,
-                        child: Padding(
-                          padding: EdgeInsets.only(left: inset, top: top),
-                          child: SizedBox(
-                            width: sideWidth,
-                            height: box.maxHeight - top,
-                            child: side,
-                          ),
+                    value: () =>
+                        (bannerEnd - (scroll.hasClients ? scroll.offset : 0))
+                            .clamp(16.0, box.maxHeight),
+                    builder: (context, top) => Align(
+                      alignment: Alignment.topLeft,
+                      child: Padding(
+                        padding: EdgeInsets.only(left: inset, top: top),
+                        child: SizedBox(
+                          width: sideWidth,
+                          height: box.maxHeight - top,
+                          child: side,
                         ),
-                      );
-                    },
+                      ),
+                    ),
                   ),
                 ),
               ],
@@ -247,7 +248,11 @@ extension _DeskDetails on _DetailsScreenState {
                             Row(
                               mainAxisSize: MainAxisSize.min,
                               spacing: 12,
-                              children: [_deskListButton(), _deskMore()],
+                              children: [
+                                _deskListButton(),
+                                if (show.onAniList) _anilistButton(),
+                                _deskMore(),
+                              ],
                             ),
                           ],
                         ),
@@ -345,6 +350,12 @@ extension _DeskDetails on _DetailsScreenState {
               'Download episodes…',
               Icons.download_rounded,
               () => _downloadSeason(site, list, _progress),
+            ),
+          if (has)
+            (
+              'Play files I have…',
+              Icons.folder_open_rounded,
+              () => _useFiles(list),
             ),
           if (has && Tracker.signedIn)
             (
@@ -526,7 +537,7 @@ extension _DeskDetails on _DetailsScreenState {
         position: menuAt(context, at),
         items: [
           for (final a in eps.actionsFor(episode, watched: watched))
-            PopupMenuItem(value: a, child: Text(eps.label(a))),
+            PopupMenuItem(value: a, child: Text(eps.labelFor(a, episode))),
         ],
       );
       if (choice != null && mounted) {
@@ -542,6 +553,12 @@ extension _DeskDetails on _DetailsScreenState {
       resumedPart: part,
       onTap: () {},
     );
+    Color tint(bool isPicked, bool hovered) =>
+        isPicked || episode.number == highlight
+        ? scheme.primary.withValues(alpha: .14)
+        : hovered
+        ? scheme.onSurface.withValues(alpha: .06)
+        : Colors.transparent;
     Widget row(bool isPicked) => Padding(
       padding: const EdgeInsets.only(bottom: 4),
       child: Hover(
@@ -558,11 +575,7 @@ extension _DeskDetails on _DetailsScreenState {
           duration: motionMs(context, 120),
           padding: const EdgeInsets.all(8),
           decoration: BoxDecoration(
-            color: isPicked || episode.number == highlight
-                ? scheme.primary.withValues(alpha: .14)
-                : hovered
-                ? scheme.onSurface.withValues(alpha: .06)
-                : Colors.transparent,
+            color: tint(isPicked, hovered),
             borderRadius: BorderRadius.circular(nested(8, radiusLarge)),
           ),
           child: LayoutBuilder(
@@ -579,7 +592,7 @@ extension _DeskDetails on _DetailsScreenState {
                       child: Stack(
                         fit: StackFit.expand,
                         children: [
-                          tile._still(context),
+                          tile._still(context, tint(isPicked, hovered)),
                           AnimatedOpacity(
                             opacity: hovered && !picking ? 1 : 0,
                             duration: motionMs(context, 120),

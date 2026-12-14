@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/services.dart';
@@ -17,6 +18,7 @@ import 'downloads.dart';
 import 'episode_actions.dart';
 import 'exo.dart' show PlayerBackend;
 import 'history.dart';
+import 'own_files.dart';
 import 'playback.dart';
 import 'pairing.dart';
 import 'party.dart' show PartySession;
@@ -77,6 +79,7 @@ Future<void> _openPlayer(
   required List<Episode> episodes,
   required int index,
   required bool dub,
+  bool stream = false,
   PartySession? party,
 }) async {
   if (_playerOpening) {
@@ -98,6 +101,7 @@ Future<void> _openPlayer(
           episodes: episodes,
           index: index,
           dub: dub,
+          stream: stream,
           party: party,
           backend: showPlayerBackend(),
         ),
@@ -291,10 +295,13 @@ class _DetailsScreenState extends State<DetailsScreen> {
   late final relations = _held(
     _ids.then((_) => Tracker.relations(widget.media)),
   );
-  late final cachedSeason = _ids.then(
-    (_) => Downloads.instance.season(widget.media),
+  late final cachedSeason = _held(
+    _ids.then((_) => Downloads.instance.season(widget.media)),
   );
-  bool _dubPicked = Settings.preferDub, expanded = false, aboutFocused = false;
+  bool _dubPicked = Settings.preferDub;
+
+  /// The synopsis shown whole. Kept here, as its box is dropped once it's scrolled away; only the box listens.
+  final _aboutOpen = ValueNotifier(false);
 
   /// Sub or dub as picked, on sites that serve them apart. Jellyfin plays the file with all its audio, picked in the
   /// player, so there it's always the one way (downloads and history are kept under it).
@@ -343,7 +350,10 @@ class _DetailsScreenState extends State<DetailsScreen> {
       }
     });
     _loadSites();
-    Filler.of(media).then((kinds) {
+    _held(_ids.then((_) => Tracker.refreshEntry(media))).then((changed) {
+      if (mounted && changed) setState(() {});
+    });
+    _held(Filler.of(media)).then((kinds) {
       if (mounted && kinds.isNotEmpty) setState(() => filler = kinds);
     });
   }
@@ -423,6 +433,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
     // Gone before the party's episode could play: nothing holds the room open.
     if (!_partyDone) widget.party?.link.session.leave().ignore();
     picked.dispose();
+    _aboutOpen.dispose();
     scroll.dispose();
     _highlightTimer?.cancel();
     super.dispose();
@@ -439,23 +450,39 @@ class _DetailsScreenState extends State<DetailsScreen> {
     _route = ModalRoute.of(context);
   }
 
-  /// [result], held back while this page animates away: a show opened moments ago (a random pick) is often still
-  /// loading when you go back, and rebuilding its episodes then stutters the back animation. A back gesture that's
-  /// cancelled lets it through.
+  /// [result], held back while this page animates away (including during a predictive-back or iOS swipe-back drag):
+  /// a show opened moments ago is often still loading when you go back, and rebuilding its episodes then stutters the
+  /// back animation. A back gesture that's cancelled lets it through.
   Future<T> _held<T>(Future<T> result) async {
     final value = await result;
-    final animation = _route?.animation;
-    if (animation != null && animation.status == AnimationStatus.reverse) {
+    final route = _route;
+    final animation = route?.animation;
+    if (animation != null &&
+        (animation.status == AnimationStatus.reverse ||
+            route!.popGestureInProgress)) {
       final settled = Completer<void>();
-      void listener(AnimationStatus status) {
-        if (status != AnimationStatus.reverse && !settled.isCompleted) {
+      void check() {
+        if (settled.isCompleted) return;
+        if (!mounted ||
+            (animation.status != AnimationStatus.reverse &&
+                !route!.popGestureInProgress)) {
           settled.complete();
         }
       }
 
-      animation.addStatusListener(listener);
-      await settled.future;
-      animation.removeStatusListener(listener);
+      void onStatus(AnimationStatus _) => check();
+      final gesture = route!.navigator?.userGestureInProgressNotifier;
+      animation.addStatusListener(onStatus);
+      gesture?.addListener(check);
+      try {
+        await settled.future.timeout(
+          const Duration(seconds: 1),
+          onTimeout: () {},
+        );
+      } finally {
+        animation.removeStatusListener(onStatus);
+        gesture?.removeListener(check);
+      }
     }
     return value;
   }
@@ -527,10 +554,12 @@ class _DetailsScreenState extends State<DetailsScreen> {
     page = null;
     listing = SiteListing(s, media, onChallenge: uiChallenge(context));
     episodes = _held(listing!.episodes()).then((list) {
-      Downloads.instance.saveSeason(
-        media,
-        list,
-      ); // keeps the offline copy current
+      // Files of it put in the download folder play from there.
+      Downloads.instance
+          .findOwnFiles(media, list)
+          // Keeps the offline copy current.
+          .whenComplete(() => Downloads.instance.saveSeason(media, list))
+          .ignore();
       return list;
     });
   });
@@ -553,6 +582,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
   Future<void> _playEpisode(
     ShowEpisodes eps,
     Episode episode, {
+    bool stream = false,
     PartySession? party,
   }) async {
     final start = eps.start(episode);
@@ -570,6 +600,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
       episodes: start.episodes,
       index: start.index,
       dub: dub,
+      stream: stream,
       party: party,
     );
     _reloadRecord(); // progress and resume point changed
@@ -584,6 +615,8 @@ class _DetailsScreenState extends State<DetailsScreen> {
     switch (action) {
       case EpisodeAction.play:
         await _playEpisode(eps, episode);
+      case EpisodeAction.stream:
+        await _playEpisode(eps, episode, stream: true);
       case EpisodeAction.markWatched:
         await _markWatched(EpisodePlan.progressWatching(episode));
       case EpisodeAction.markUnwatched:
@@ -599,6 +632,8 @@ class _DetailsScreenState extends State<DetailsScreen> {
       case EpisodeAction.deleteDownload:
         final download = Downloads.instance.entry(media, episode.number, dub);
         if (download != null) await confirmDeleteDownload(context, download);
+      case EpisodeAction.useFile:
+        await _useFiles(eps.episodes, only: episode);
       case EpisodeAction.discuss:
         await openEpisodeDiscussion(
           context,
@@ -608,6 +643,63 @@ class _DetailsScreenState extends State<DetailsScreen> {
         );
       case EpisodeAction.select:
         _togglePick(episode);
+    }
+  }
+
+  /// Asks for video files the user already has and plays their episodes from them: the one picked for [only], else
+  /// each file for the episode its name numbers.
+  Future<void> _useFiles(List<Episode> season, {Episode? only}) async {
+    final types = [
+      XTypeGroup(
+        label: 'Videos',
+        extensions: isDesktop ? videoExtensions.toList() : null,
+        mimeTypes: const ['video/*'],
+        // Matroska has no type of its own on Apple's systems, so any file there.
+        uniformTypeIdentifiers: const ['public.movie', 'public.data'],
+      ),
+    ];
+    try {
+      final files = only == null
+          ? await openFiles(acceptedTypeGroups: types)
+          : [?await openFile(acceptedTypeGroups: types)];
+      if (files.isEmpty) return;
+      var used = 0;
+      for (final file in files) {
+        final number =
+            only?.number ??
+            ownEpisode(file.name, media) ??
+            episodeOfFile(file.name);
+        final episode = season.where((e) => e.number == number).firstOrNull;
+        if (episode == null) continue;
+        await Downloads.instance.useFile(
+          media,
+          episode,
+          file.path,
+          name: file.name,
+        );
+        used++;
+      }
+      if (used > 0) await Downloads.instance.saveSeason(media, season);
+      if (!mounted) return;
+      if (used == 0) {
+        showError(
+          context,
+          files.length == 1
+              ? "Couldn't tell which episode ${files.single.name} is. Use the episode's own menu instead."
+              : "Couldn't tell which episodes those files are. Use each episode's own menu instead.",
+        );
+      } else {
+        showSuccess(
+          context,
+          only != null
+              ? 'Episode ${epNumber(only.number)} plays from your file'
+              : used == files.length
+              ? '$used ${used == 1 ? 'episode plays' : 'episodes play'} from your files'
+              : '$used of ${files.length} files matched an episode',
+        );
+      }
+    } catch (e) {
+      if (mounted) showError(context, e);
     }
   }
 
@@ -644,7 +736,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
               if (a == EpisodeAction.deleteDownload)
                 DestructiveTile(
                   icon: Icons.delete_outline_rounded,
-                  title: eps.label(a),
+                  title: eps.labelFor(a, episode),
                   onTap: () => Navigator.pop(context, a),
                 )
               else
@@ -653,6 +745,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
                   leading: Icon(switch (a) {
                     EpisodeAction.markUnwatched => Icons.remove_done_rounded,
                     EpisodeAction.markWatched => Icons.done_all_rounded,
+                    EpisodeAction.stream => Icons.cloud_outlined,
                     _ => Icons.download_rounded,
                   }),
                   title: Text(eps.label(a)),
@@ -726,6 +819,37 @@ class _DetailsScreenState extends State<DetailsScreen> {
                       'Downloading ${toDownload.length} ${_audioWord}episodes',
                     );
                     done();
+                  },
+                ),
+              if (eps.length == 1 && toDownload.isNotEmpty && !remoteOnly)
+                IconButton(
+                  tooltip: 'Play a file I have',
+                  icon: const Icon(Icons.folder_open_rounded),
+                  onPressed: () {
+                    final episode = eps.single;
+                    done();
+                    _useFiles(season, only: episode);
+                  },
+                ),
+              if (site != null &&
+                  eps.length == 1 &&
+                  Downloads.instance.toPlay(
+                        media,
+                        eps.single.number,
+                        dub: dub,
+                      ) !=
+                      null)
+                IconButton(
+                  tooltip: 'Stream instead',
+                  icon: const Icon(Icons.cloud_outlined),
+                  onPressed: () {
+                    final episode = eps.single;
+                    done();
+                    _playEpisode(
+                      _showEpisodes(season, site),
+                      episode,
+                      stream: true,
+                    );
                   },
                 ),
               if (downloaded.isNotEmpty)
@@ -928,6 +1052,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
           // Holds the button's place while things load.
           null =>
             snap.connectionState == ConnectionState.done ||
+                    sitesError != null || // nothing more is coming
                     saved.connectionState != ConnectionState.done
                 ? const SizedBox.shrink()
                 : SizedBox(
@@ -1015,6 +1140,13 @@ class _DetailsScreenState extends State<DetailsScreen> {
     );
   }
 
+  /// The show's page on AniList: its staff, characters, tags, reviews.
+  Widget _anilistButton() => IconButton(
+    tooltip: 'Open on AniList',
+    icon: const Icon(Icons.open_in_new_rounded),
+    onPressed: () => openLink(context, anilistPage(media)),
+  );
+
   /// Play on the paired TV, download episodes, mark the season watched. (Fixing the site's match sits by the site
   /// picker.)
   Widget _moreMenu() => ValueListenableBuilder(
@@ -1037,6 +1169,14 @@ class _DetailsScreenState extends State<DetailsScreen> {
               icon: Icons.download_rounded,
               label: 'Download episodes…',
               onTap: () => _downloadSeason(site, list, _progress),
+              destructive: false,
+            ),
+          // No picking files with a remote.
+          if (hasEpisodes && !remoteOnly)
+            (
+              icon: Icons.folder_open_rounded,
+              label: 'Play files I have…',
+              onTap: () => _useFiles(list),
               destructive: false,
             ),
           if (hasEpisodes && Tracker.signedIn)
@@ -1135,42 +1275,10 @@ class _DetailsScreenState extends State<DetailsScreen> {
     onPressed: () => openSearch(context, SearchFilters(genres: {genre})),
   );
 
-  /// The synopsis, a few lines until tapped; focusable so a remote can open it too.
-  /// Its outline is drawn around the text as laid out, so it grows with it (an ink highlight kept the size it
-  /// had before the text expanded).
   Widget _about(String description) => Transform.translate(
     // Its padding, so the text starts where the rest of the page does.
     offset: const Offset(-8, 0),
-    child: _aboutBox(description),
-  );
-
-  Widget _aboutBox(String description) => InkWell(
-    borderRadius: BorderRadius.circular(radiusLarge),
-    focusColor: Colors.transparent,
-    onFocusChange: (v) => setState(() => aboutFocused = v),
-    onTap: () => setState(() => expanded = !expanded),
-    child: DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(radiusLarge),
-        color: aboutFocused
-            ? scheme.onSurface.withValues(alpha: .08)
-            : Colors.transparent,
-        border: Border.all(
-          color: aboutFocused ? scheme.onSurface : Colors.transparent,
-          width: 2,
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(8),
-        child: Text(
-          description,
-          maxLines: expanded ? null : 3,
-          overflow: expanded ? null : TextOverflow.ellipsis,
-          style: Theme.of(context).textTheme.bodyMedium
-              ?.copyWith(color: scheme.onSurfaceVariant, height: 1.5),
-        ),
-      ),
-    ),
+    child: _AboutBox(description, open: _aboutOpen),
   );
 
   Widget _related() => Settings.groupSeasons
@@ -1280,9 +1388,19 @@ class _DetailsScreenState extends State<DetailsScreen> {
           ),
           child: SafeArea(
             top: false,
+            // As the navigation pill: a foldable's clock takes room up by the top, not down here.
+            left: false,
+            right: false,
             child: Padding(
               padding: EdgeInsets.fromLTRB(side, 28, side, 12),
-              child: picked.active ? _pickedActions() : _playAction(),
+              // A button, not a bar across an unfolded phone or a tablet.
+              child: Center(
+                heightFactor: 1,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 560),
+                  child: picked.active ? _pickedActions() : _playAction(),
+                ),
+              ),
             ),
           ),
         ),
@@ -1294,23 +1412,13 @@ class _DetailsScreenState extends State<DetailsScreen> {
               pinned: true,
               stretch: true,
               expandedHeight: height * .5,
-              actions: [_moreMenu()],
+              actions: [if (show.onAniList) _anilistButton(), _moreMenu()],
               flexibleSpace: FlexibleSpaceBar(
                 stretchModes: const [StretchMode.zoomBackground],
                 background: Stack(
                   fit: StackFit.expand,
                   children: [
-                    // Starting under the pinned header, whose band would hide the top of the art (often a face).
-                    Padding(
-                      padding: EdgeInsets.only(
-                        top: MediaQuery.paddingOf(context).top + kToolbarHeight,
-                      ),
-                      child: Artwork(
-                        show.cover,
-                        color: show.color,
-                        alignment: const Alignment(0, -.4),
-                      ),
-                    ),
+                    KeyArt(media, alignment: const Alignment(0, -.4)),
                     DecoratedBox(decoration: keyArtFade),
                     // The back and ⋮ buttons stay readable over any art.
                     const HeaderScrim(),
@@ -1377,7 +1485,14 @@ class _DetailsScreenState extends State<DetailsScreen> {
                   ],
                   if (description.isNotEmpty) ...[
                     const SizedBox(height: 16),
-                    _about(description),
+                    // Lines stay short enough to read where the page is wide.
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 720),
+                        child: _about(description),
+                      ),
+                    ),
                   ],
                 ],
               ),
@@ -1778,6 +1893,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
     Widget? wrongShow,
   }) {
     final pages = plan.pages;
+    final hasFiller = list.any((e) => filler.containsKey(e.number));
     final pageChips = SizedBox(
       height: 40,
       child: ListView.separated(
@@ -1800,7 +1916,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (list.any((episode) => filler.containsKey(episode.number)))
+          if (hasFiller)
             Padding(
               padding: EdgeInsets.only(left: 8, right: side, bottom: 8),
               child: SwitchListTile.adaptive(
@@ -1815,8 +1931,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
                     setState(() => Settings.skipFiller = value),
               ),
             ),
-          if (!isTv &&
-              list.any((episode) => filler.containsKey(episode.number)))
+          if (!isTv && hasFiller)
             Padding(
               padding: const EdgeInsets.only(left: 8, bottom: 8),
               child: TextButton.icon(
@@ -1967,6 +2082,56 @@ class _DetailsScreenState extends State<DetailsScreen> {
       builder: tile,
     );
   }
+}
+
+/// The synopsis, a few lines until tapped; focusable so a remote can open it too.
+/// Its outline is drawn around the text as laid out, so it grows with it (an ink highlight kept the size it
+/// had before the text expanded).
+class _AboutBox extends StatefulWidget {
+  const _AboutBox(this.description, {required this.open});
+
+  final String description;
+  final ValueNotifier<bool> open;
+
+  @override
+  State<_AboutBox> createState() => _AboutBoxState();
+}
+
+class _AboutBoxState extends State<_AboutBox> {
+  bool focused = false;
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+    borderRadius: BorderRadius.circular(radiusLarge),
+    focusColor: Colors.transparent,
+    onFocusChange: (v) => setState(() => focused = v),
+    onTap: () => widget.open.value = !widget.open.value,
+    child: DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(radiusLarge),
+        color: focused
+            ? scheme.onSurface.withValues(alpha: .08)
+            : Colors.transparent,
+        border: Border.all(
+          color: focused ? scheme.onSurface : Colors.transparent,
+          width: 2,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(8),
+        child: ValueListenableBuilder(
+          valueListenable: widget.open,
+          builder: (context, open, _) => Text(
+            widget.description,
+            maxLines: open ? null : 3,
+            overflow: open ? null : TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.bodyMedium
+                ?.copyWith(color: scheme.onSurfaceVariant, height: 1.5),
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
 /// An episode row that hears picks itself: a pick redraws only the rows whose state it changed, not the page or the
@@ -2466,7 +2631,10 @@ class _EpisodeTile extends StatelessWidget {
               onTap: onTap,
               onLongPress: onLongPress,
               semanticLabel: 'Episode ${epNumber(episode.number)}',
-              child: AspectRatio(aspectRatio: 16 / 9, child: _still(context)),
+              child: AspectRatio(
+                aspectRatio: 16 / 9,
+                child: _still(context, Colors.transparent),
+              ),
             ),
             const SizedBox(height: 8),
             title,
@@ -2483,10 +2651,11 @@ class _EpisodeTile extends StatelessWidget {
     }
     final overview = episode.overview;
     final picked = selected;
+    final tint = picked == true
+        ? scheme.primary.withValues(alpha: .12) // the picked posters' tint
+        : Colors.transparent;
     return Material(
-      color: picked == true
-          ? scheme.primary.withValues(alpha: .12) // the picked posters' tint
-          : Colors.transparent,
+      color: tint,
       child: InkWell(
         onTap: onTap,
         onLongPress: onLongPress == null
@@ -2511,7 +2680,7 @@ class _EpisodeTile extends StatelessWidget {
                   borderRadius: BorderRadius.circular(radiusMedium),
                   child: AspectRatio(
                     aspectRatio: 16 / 9,
-                    child: _still(context),
+                    child: _still(context, tint),
                   ),
                 ),
               ),
@@ -2576,13 +2745,20 @@ class _EpisodeTile extends StatelessWidget {
     );
   }
 
-  Widget _still(BuildContext context) {
+  /// The still on a row tinted [behind] over the page.
+  Widget _still(BuildContext context, Color behind) {
     final part = resumedPart;
     return Stack(
       fit: StackFit.expand,
       children: [
-        Opacity(
-          opacity: watched ? .4 : 1,
+        // Dimmed to 40% by the row's own colour over it: an Opacity costs a layer for each watched row on screen.
+        DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(
+            color: watched
+                ? Color.alphaBlend(behind, scheme.surface).withValues(alpha: .6)
+                : null,
+          ),
           child: Artwork(
             episode.thumbnail,
             placeholder: Center(
@@ -2713,13 +2889,14 @@ class _EpisodeRowState extends State<_EpisodeRow> {
   Widget build(BuildContext context) => TvRow(
     child: SizedBox(
       height: _EpisodeRow.width * 9 / 16 + 88,
-      child: ListView.separated(
+      child: ListView.builder(
         controller: controller,
         scrollDirection: Axis.horizontal,
-        // Clipped to the row, with room at the top for a focused still to grow.
-        padding: const EdgeInsets.fromLTRB(tvMargin, 12, tvMargin, 0),
+        // Clipped to the row, with room at the top for a focused still to grow. The last one has its gutter after
+        // it, as they all do.
+        padding: EdgeInsets.fromLTRB(tvMargin, 12, tvMargin - gutter, 0),
         itemCount: widget.count,
-        separatorBuilder: (_, _) => SizedBox(width: gutter),
+        itemExtent: _EpisodeRow.width + gutter,
         itemBuilder: (context, i) => Align(
           alignment: Alignment.topLeft,
           child: widget.itemBuilder(context, i),
@@ -2790,9 +2967,11 @@ class _DownloadButton extends StatelessWidget {
           ),
         ),
         DownloadStatus.done => IconButton(
-          tooltip: 'Downloaded · tap to delete',
+          tooltip: d!.ownFile
+              ? 'Plays from your file · tap to stop'
+              : 'Downloaded · tap to delete',
           icon: Icon(Icons.download_done_rounded, color: scheme.primary),
-          onPressed: () => confirmDeleteDownload(context, d!),
+          onPressed: () => confirmDeleteDownload(context, d),
         ),
         DownloadStatus.failed => IconButton(
           tooltip: d!.error ?? 'Download failed',
@@ -2911,22 +3090,40 @@ Future<bool> confirmDeleteDownloads(
   String? show,
 }) async {
   final one = downloads.length == 1;
-  final freed = formatBytes(downloads.fold(0, (n, d) => n + d.bytes));
+  // The user's own files aren't deleted, only no longer played here.
+  final kept = downloads.where((d) => d.file != null).length;
+  final freed = formatBytes(
+    downloads.fold(0, (n, d) => d.file == null ? n + d.bytes : n),
+  );
+  final onlyKept = kept == downloads.length;
   final ok = await confirmDestructive(
     context,
-    title: one
+    title: onlyKept
+        ? one
+              ? 'Stop using your file for Episode ${epNumber(downloads.single.number)}?'
+              : 'Stop using $kept of your files?'
+        : one
         ? 'Delete Episode ${epNumber(downloads.single.number)}?'
         : 'Delete ${downloads.length} downloads?',
     message:
-        '${show == null ? '' : '$show · '}$freed will be freed on this device.',
-    action: 'Delete',
+        '${show == null ? '' : '$show · '}'
+        '${onlyKept ? 'Nothing is deleted.' : '$freed will be freed on this device.'
+                  '${kept == 0 ? '' : ' Your own files stay where they are.'}'}',
+    action: onlyKept ? 'Stop using' : 'Delete',
   );
   if (!ok) return false;
   for (final d in downloads) {
     await Downloads.instance.remove(d);
   }
   if (context.mounted) {
-    showSuccess(context, one ? 'Download deleted' : 'Downloads deleted');
+    showSuccess(
+      context,
+      onlyKept
+          ? 'No longer playing from your ${one ? 'file' : 'files'}'
+          : one
+          ? 'Download deleted'
+          : 'Downloads deleted',
+    );
   }
   return true;
 }
@@ -2939,7 +3136,9 @@ Future<void> playDownload(
 ) {
   final playable = [
     for (final d in group)
-      if (d.status == DownloadStatus.done && d.dub == download.dub) d,
+      if (d.status == DownloadStatus.done &&
+          (d.dub == download.dub || d.ownFile || download.ownFile))
+        d,
   ]..sort((a, b) => a.number.compareTo(b.number));
   return _openPlayer(
     context,

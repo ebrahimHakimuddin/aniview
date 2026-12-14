@@ -197,13 +197,14 @@ class NostrKey {
     ),
   );
 
+  static final _hexDigits = RegExp(r'^[0-9a-f]+$');
+
   /// Whether [signature] is [pubkey]'s BIP-340 signature of [hash]; false for anything malformed.
   static bool verify(String pubkey, String hash, String signature) {
-    final hex = RegExp(r'^[0-9a-f]+$');
     if (pubkey.length != 64 || hash.length != 64 || signature.length != 128) {
       return false;
     }
-    if (![pubkey, hash, signature].every(hex.hasMatch)) return false;
+    if (![pubkey, hash, signature].every(_hexDigits.hasMatch)) return false;
     try {
       return bip340.verify(pubkey, hash, signature);
     } catch (_) {
@@ -280,18 +281,25 @@ class NostrTransport implements PartyTransport {
   @override
   Stream<String> get incoming => _incoming.stream;
 
+  /// Our messages, signed and sent one after another; [close] waits for those it was given before.
+  Future<void> _sending = Future.value();
+
   @override
   Future<void> send(String message) async {
     final keys = _keys ?? await room.keys;
     if (_closed) return;
     final now = _clock();
-    final event = _key.event(
-      createdAt: now ~/ 1000,
-      kind: partyEventKind,
-      tags: [
-        ['d', keys.tag],
-      ],
-      content: base64.encode(seal(keys.key, message)),
+    final sent = _sending.then((_) => _send(keys, message, now));
+    _sending = sent.catchError((Object _) {});
+    await sent;
+  }
+
+  Future<void> _send(PartyKeys keys, String message, int now) async {
+    final event = await _signed(
+      _key,
+      keys.tag,
+      base64.encode(seal(keys.key, message)),
+      now,
     );
     final frame = jsonEncode(['EVENT', event]);
     _recent
@@ -303,6 +311,27 @@ class NostrTransport implements PartyTransport {
     }
   }
 
+  // Signing and checking take ~7 ms each on a desktop, and several times that on a phone: off the UI isolate. Static,
+  // so what's handed over is only what they're given.
+  static Future<Map<String, Object>> _signed(
+    NostrKey key,
+    String tag,
+    String content,
+    int now,
+  ) => Isolate.run(
+    () => key.event(
+      createdAt: now ~/ 1000,
+      kind: partyEventKind,
+      tags: [
+        ['d', tag],
+      ],
+      content: content,
+    ),
+  );
+
+  static Future<bool> _verified(String pubkey, String id, String sig) =>
+      Isolate.run(() => NostrKey.verify(pubkey, id, sig));
+
   /// How long [close] gives the relays to take what was just sent (a goodbye): a public relay drops an event
   /// whose connection closes before it has accepted it.
   static const flushPatience = Duration(milliseconds: 1500);
@@ -311,6 +340,7 @@ class NostrTransport implements PartyTransport {
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    await _sending;
     await Future.wait([for (final relay in _relays) relay.close()]);
     _usable.value = 0;
     await _incoming.close();
@@ -320,11 +350,26 @@ class NostrTransport implements PartyTransport {
     if (!_closed) _usable.value = _relays.where((r) => r.usable).length;
   }
 
-  /// One event from [relay]'s subscription: [relay] is usable if it checks out, and its message goes to
-  /// [incoming] if it's someone else's and new.
+  /// The events received, checked one after another in the order they came.
+  Future<void> _checking = Future.value();
+
   void _onEvent(_Relay relay, Object? event) {
+    final since = relay.setbacks;
+    _checking = _checking
+        .then((_) => _check(relay, event, since))
+        .catchError((Object _) {});
+  }
+
+  /// One event from [relay]'s subscription: [relay] is usable if it checks out, and its message goes to
+  /// [incoming] if it's someone else's and new. What the relay did wrong after sending it ([since] is its
+  /// [_Relay.setbacks] then) still counts.
+  Future<void> _check(_Relay relay, Object? event, int since) async {
     final keys = _keys;
     if (keys == null) return;
+    void markUsable() {
+      if (relay.setbacks == since) relay.markUsable();
+    }
+
     if (event
         case {
           'id': final String id,
@@ -343,11 +388,11 @@ class NostrTransport implements PartyTransport {
       if ((_clock() ~/ 1000 - createdAt).abs() > clockSlack) return;
       final known = _seen[id];
       if (known != null) {
-        if (known == sig) relay.markUsable();
+        if (known == sig) markUsable();
         return;
       }
       // AES-GCM first: it's cheap and needs the room key, so an outsider who knows only the tag can't make every
-      // peer run the (pure Dart, ~9 ms) signature check.
+      // peer run the (pure Dart, ~9 ms) signature check, which runs off the UI isolate.
       final String text;
       try {
         text = unseal(keys.key, base64.decode(content));
@@ -355,10 +400,10 @@ class NostrTransport implements PartyTransport {
         return;
       }
       if (id != NostrKey.eventId(pubkey, createdAt, kind, tags, content) ||
-          !NostrKey.verify(pubkey, id, sig)) {
+          !await _verified(pubkey, id, sig)) {
         return;
       }
-      relay.markUsable();
+      markUsable();
       _seen[id] = sig;
       if (_seen.length > 1024) _seen.remove(_seen.keys.first);
       if (pubkey == _key.pubkey) return;
@@ -458,7 +503,11 @@ class _Relay {
     _t._countUsable();
   }
 
+  /// Times it has turned out unusable (a refusal, a lost connection), for an event still being checked meanwhile.
+  int setbacks = 0;
+
   void _unusable() {
+    setbacks++;
     if (!usable) return;
     usable = false;
     _t._countUsable();

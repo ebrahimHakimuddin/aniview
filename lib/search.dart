@@ -232,6 +232,18 @@ class _SearchScreenState extends State<SearchScreen> {
   /// What's popular, so an empty search still has somewhere to go.
   late final trending = Tracker.trending();
 
+  /// The first trending show of each genre, which lends the genre's tile its art.
+  late final _genreArt = trending.then((shows) {
+    final art = <Object?, Show>{};
+    for (final m in shows) {
+      final show = Show(m);
+      for (final genre in show.genres) {
+        art.putIfAbsent(genre, () => show);
+      }
+    }
+    return art;
+  });
+
   @override
   void initState() {
     super.initState();
@@ -602,86 +614,87 @@ class _SearchScreenState extends State<SearchScreen> {
     final text = Theme.of(context).textTheme;
     if (!search.searched) {
       final recent = Settings.recentSearches;
-      return ListView(
-        padding: EdgeInsets.only(
-          bottom: 24 + MediaQuery.paddingOf(context).bottom,
-        ),
-        children: [
-          if (recent.isNotEmpty) ...[
-            SectionHeader(
-              'Recent searches',
-              action: TextButton(
-                onPressed: () =>
-                    setState(() => Settings.recentSearches = const []),
-                child: const Text('Clear'),
-              ),
-            ),
-            Padding(
-              padding: EdgeInsets.symmetric(horizontal: side),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final q in recent)
-                    ActionChip(
-                      avatar: const Icon(Icons.history_rounded, size: 18),
-                      label: Text(q),
-                      onPressed: () {
-                        controller.text = q;
-                        search.submit(q);
-                      },
-                    ),
-                ],
-              ),
-            ),
-          ],
-          FutureBuilder(
-            future: trending,
-            builder: (context, snap) => (snap.data ?? const []).isEmpty
-                ? const SizedBox.shrink()
-                : MediaRow('Trending now', snap.data!),
-          ),
-          const SectionHeader('Browse by genre'),
-          FutureBuilder(
-            future: trending,
-            builder: (context, snap) => GridView(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              padding: EdgeInsets.symmetric(horizontal: side),
-              gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
-                maxCrossAxisExtent:
-                    gridTileExtent, // columns line up with the poster grids
-                mainAxisExtent: isTv ? 120 : 96,
-                crossAxisSpacing: gutter,
-                mainAxisSpacing: isTv ? gutter : 16,
-              ),
-              children: [
-                for (final (i, genre) in _genres.indexed)
-                  FadeIn(
-                    index: i,
-                    child: _GenreTile(
-                      genre,
-                      // A trending show of the genre lends it its art.
-                      art: (snap.data ?? const [])
-                          .map((m) => Show(m))
-                          .where((m) => m.genres.contains(genre))
-                          .firstOrNull,
-                      onTap: () => _setFilters(SearchFilters(genres: {genre})),
-                    ),
+      return CustomScrollView(
+        slivers: [
+          SliverList.list(
+            children: [
+              if (recent.isNotEmpty) ...[
+                SectionHeader(
+                  'Recent searches',
+                  action: TextButton(
+                    onPressed: () =>
+                        setState(() => Settings.recentSearches = const []),
+                    child: const Text('Clear'),
                   ),
+                ),
+                Padding(
+                  padding: EdgeInsets.symmetric(horizontal: side),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final q in recent)
+                        ActionChip(
+                          avatar: const Icon(Icons.history_rounded, size: 18),
+                          label: Text(q),
+                          onPressed: () {
+                            controller.text = q;
+                            search.submit(q);
+                          },
+                        ),
+                    ],
+                  ),
+                ),
               ],
-            ),
+              FutureBuilder(
+                future: trending,
+                builder: (context, snap) => (snap.data ?? const []).isEmpty
+                    ? const SizedBox.shrink()
+                    : MediaRow('Trending now', snap.data!),
+              ),
+              const SectionHeader('Browse by genre'),
+            ],
           ),
-          if (recent.isEmpty)
-            Padding(
-              padding: EdgeInsets.fromLTRB(side, 24, side, 0),
-              child: Text(
-                'Search by English or Japanese title, or narrow things down with filters.',
-                style: text.bodyMedium?.copyWith(
-                  color: scheme.onSurfaceVariant,
+          SliverPadding(
+            padding: EdgeInsets.symmetric(horizontal: side),
+            sliver: FutureBuilder(
+              future: _genreArt,
+              builder: (context, snap) => SliverGrid.builder(
+                gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+                  maxCrossAxisExtent:
+                      gridTileExtent, // columns line up with the poster grids
+                  mainAxisExtent: isTv ? 120 : 96,
+                  crossAxisSpacing: gutter,
+                  mainAxisSpacing: isTv ? gutter : 16,
+                ),
+                itemCount: _genres.length,
+                itemBuilder: (context, i) => FadeIn(
+                  index: i,
+                  child: _GenreTile(
+                    _genres[i],
+                    art: snap.data?[_genres[i]],
+                    onTap: () =>
+                        _setFilters(SearchFilters(genres: {_genres[i]})),
+                  ),
                 ),
               ),
             ),
+          ),
+          if (recent.isEmpty)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(side, 24, side, 0),
+                child: Text(
+                  'Search by English or Japanese title, or narrow things down with filters.',
+                  style: text.bodyMedium?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ),
+          SliverToBoxAdapter(
+            child: SizedBox(height: 24 + MediaQuery.paddingOf(context).bottom),
+          ),
         ],
       );
     }
@@ -735,6 +748,8 @@ class _SearchScreenState extends State<SearchScreen> {
                 index: i % 3,
                 child: PosterCard(
                   search.items[i],
+                  // TV, "See all": straight into the shows, ready to scroll; the filters are a press up.
+                  autofocus: isTv && _pushed && i == 0,
                   onBack: _remember,
                   onFocused: (media) {
                     if (mounted) _preview.value = media;

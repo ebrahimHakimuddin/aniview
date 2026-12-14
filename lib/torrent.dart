@@ -41,13 +41,15 @@ class Release {
   final String? page;
 
   /// The group that released it: the "[Group]" its title starts with.
-  String? get group => RegExp(r'^\[([^\]]+)\]').firstMatch(title)?[1];
+  String? get group => _groupTag.firstMatch(title)?[1];
 
   String get magnet =>
       'magnet:?xt=urn:btih:$hash&dn=${Uri.encodeQueryComponent(title)}'
       '&tr=${Uri.encodeQueryComponent('http://nyaa.tracker.wf:7777/announce')}'
       '&tr=${Uri.encodeQueryComponent('udp://tracker.opentrackr.org:1337/announce')}';
 }
+
+final _groupTag = RegExp(r'^\[([^\]]+)\]');
 
 /// The releases in a Nyaa RSS page.
 List<Release> nyaaReleases(String rss) => [
@@ -118,50 +120,53 @@ String _unescape(String s) => s
 /// for one episode); no episodes when it numbers none (a season pack).
 typedef Held = ({int? season, num? from, num? to});
 
+// Built once: a search reads hundreds of names, and each is tried against most of these.
+final _noise = RegExp(
+      r'\[[0-9a-f]{8}\]|\.(mkv|mp4|avi|webm)$|\b\d{3,4}[pi]\b|\b\d{3,4}x\d{3,4}\b|\b[xh]\.?26[45]\b'
+      r'|\b(?:8|10)[- ]?bits?\b|\d\.\d\b|\b(?:19|20)\d\d\b',
+      caseSensitive: false,
+    ),
+    _seasonEpisode = RegExp(
+      r'\bS(\d{1,2})[\s.]?E(\d{1,4}(?:\.5)?)(?:v\d)?(?:\s?-\s?E?(\d{1,4}))?\b',
+      caseSensitive: false,
+    ),
+    _seasonMarker = RegExp(
+      r'\bS(\d{1,2})(?:v\d)?\b|\bSeason (\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th) Season\b',
+      caseSensitive: false,
+    ),
+    // "(01-28)", "01 ~ 12"; never "Title - 05", which is one episode.
+    _episodeRange = RegExp(
+      r'(?<![\w.])(\d{1,4})(?:-|\s?~\s?| to )(\d{1,4})(?![\w.])',
+    ),
+    _dashed = RegExp(r'\s-\s(\d{1,4}(?:\.5)?)(?:v\d)?(?=\s|$|\[|\()'),
+    _spelled = RegExp(
+      r'\bEp?(?:isode)?\.?\s?(\d{1,4})(?:v\d)?\b',
+      caseSensitive: false,
+    ),
+    _bracketed = RegExp(r'\[(\d{1,4})(?:v\d)?\]'),
+    _leading = RegExp(r'^\s*(\d{1,4})(?:v\d)?(?=\s|$)');
+
 Held episodesIn(String name) {
-  final s = name
-      .replaceAll(
-        RegExp(
-          r'\[[0-9a-f]{8}\]|\.(mkv|mp4|avi|webm)$|\b\d{3,4}[pi]\b|\b\d{3,4}x\d{3,4}\b|\b[xh]\.?26[45]\b'
-          r'|\b(?:8|10)[- ]?bits?\b|\d\.\d\b|\b(?:19|20)\d\d\b',
-          caseSensitive: false,
-        ),
-        ' ',
-      )
-      .replaceAll('_', ' ');
+  final s = name.replaceAll(_noise, ' ').replaceAll('_', ' ');
   num n(String v) => num.parse(v);
-  final se = RegExp(
-    r'\bS(\d{1,2})[\s.]?E(\d{1,4}(?:\.5)?)(?:v\d)?(?:\s?-\s?E?(\d{1,4}))?\b',
-    caseSensitive: false,
-  ).firstMatch(s);
+  final se = _seasonEpisode.firstMatch(s);
   if (se != null) {
     return (season: int.parse(se[1]!), from: n(se[2]!), to: n(se[3] ?? se[2]!));
   }
-  final marker = RegExp(
-    r'\bS(\d{1,2})(?:v\d)?\b|\bSeason (\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th) Season\b',
-    caseSensitive: false,
-  ).firstMatch(s);
+  final marker = _seasonMarker.firstMatch(s);
   final season = marker == null
       ? null
       : int.parse(marker[1] ?? marker[2] ?? marker[3]!);
-  // "(01-28)", "01 ~ 12"; never "Title - 05", which is one episode.
-  final range = RegExp(
-    r'(?<![\w.])(\d{1,4})(?:-|\s?~\s?| to )(\d{1,4})(?![\w.])',
-  ).firstMatch(s);
+  final range = _episodeRange.firstMatch(s);
   if (range != null && n(range[1]!) < n(range[2]!)) {
     return (season: season, from: n(range[1]!), to: n(range[2]!));
   }
   final one =
       // The last " - 05": a title may have a " - " of its own.
-      RegExp(r'\s-\s(\d{1,4}(?:\.5)?)(?:v\d)?(?=\s|$|\[|\()')
-          .allMatches(s)
-          .lastOrNull ??
-      RegExp(
-        r'\bEp?(?:isode)?\.?\s?(\d{1,4})(?:v\d)?\b',
-        caseSensitive: false,
-      ).firstMatch(s) ??
-      RegExp(r'\[(\d{1,4})(?:v\d)?\]').firstMatch(s) ??
-      RegExp(r'^\s*(\d{1,4})(?:v\d)?(?=\s|$)').firstMatch(s);
+      _dashed.allMatches(s).lastOrNull ??
+      _spelled.firstMatch(s) ??
+      _bracketed.firstMatch(s) ??
+      _leading.firstMatch(s);
   final v = one == null ? null : n(one[1]!);
   return (season: season, from: v, to: v);
 }
@@ -205,22 +210,77 @@ abstract class Debrid {
   /// A link to the file [wanted] picks in [release]; throws when the service can't give one at once (not cached).
   Future<String> link(Release release, bool Function(String name) wanted);
 
+  /// Which of [hashes] the service has ready; null when it only says so once one is tried.
+  Future<Set<String>>? cached(List<String> hashes) => null;
+
+  static Debrid of(DebridService service, String key) => switch (service) {
+    DebridService.torbox => TorBox(key),
+    DebridService.realDebrid => RealDebrid(key),
+    DebridService.premiumize => Premiumize(key),
+    DebridService.allDebrid => AllDebrid(key),
+    DebridService.debridLink => DebridLink(key),
+  };
+
   /// The services the user saved a key for, in the order they're tried.
   static List<Debrid> get saved => [
-    if (Settings.torboxKey.isNotEmpty) TorBox(Settings.torboxKey),
-    if (Settings.realDebridKey.isNotEmpty) RealDebrid(Settings.realDebridKey),
+    for (final s in DebridService.values)
+      if (Settings.debridKey(s) case final key when key.isNotEmpty) of(s, key),
   ];
 }
 
+/// How long to wait between asking a service again; replaced in tests.
+@visibleForTesting
+Duration debridWait = const Duration(seconds: 1);
+
+/// The JSON answer to [request], asked up to three times while the service is busy or down for a moment.
 Future<dynamic> _json(http.BaseRequest request) async {
-  final response = await send(request);
-  if (response.statusCode >= 300) {
-    throw HttpException('HTTP ${response.statusCode}', uri: request.url);
+  for (var attempt = 1; ; attempt++) {
+    // A request goes out once, so each try sends a copy. (A form with parts can't be copied, and gets one.)
+    final response = await send(
+      request is http.Request
+          ? (http.Request(request.method, request.url)
+              ..headers.addAll(request.headers)
+              ..bodyBytes = request.bodyBytes)
+          : request,
+    );
+    if (const {429, 502, 503, 504}.contains(response.statusCode) &&
+        request is http.Request &&
+        attempt < 3) {
+      await Future.delayed(debridWait * attempt);
+      continue;
+    }
+    if (response.statusCode >= 300) {
+      throw HttpException('HTTP ${response.statusCode}', uri: request.url);
+    }
+    return response.body.isEmpty ? null : jsonDecode(response.body);
   }
-  return response.body.isEmpty ? null : jsonDecode(response.body);
 }
 
-class TorBox implements Debrid {
+/// [hashes] checked a hundred at a time: a long show's would make an address too long for the service to take.
+Future<Set<String>> _inChunks(
+  List<String> hashes,
+  Future<Iterable<String>> Function(List<String> some) check,
+) async => {
+  for (final found in await Future.wait([
+    for (var i = 0; i < hashes.length; i += 100)
+      check(hashes.skip(i).take(100).toList()),
+  ]))
+    ...found,
+};
+
+/// The link of the file [wanted] picks among [files].
+String _linkIn(
+  List<({String name, String? link})> files,
+  bool Function(String) wanted,
+) {
+  final pick = pickFile([
+    for (final f in files) f.name.split('/').last, // without its folders
+  ], wanted);
+  if (pick == null) throw StateError('No such episode in the torrent');
+  return files[pick].link ?? (throw StateError('Not cached'));
+}
+
+class TorBox extends Debrid {
   TorBox(this.key);
   final String key;
 
@@ -235,14 +295,17 @@ class TorBox implements Debrid {
     return body['data'];
   }
 
-  /// Which of [hashes] TorBox has ready.
-  Future<Set<String>> cached(Iterable<String> hashes) async => {
-    for (final t
-        in await _get('checkcached?hash=${hashes.join(',')}&format=list')
-                as List? ??
-            const [])
-      '${t['hash']}'.toLowerCase(),
-  };
+  @override
+  Future<Set<String>> cached(List<String> hashes) => _inChunks(
+    hashes,
+    (some) async => [
+      for (final t
+          in await _get('checkcached?hash=${some.join(',')}&format=list')
+                  as List? ??
+              const [])
+        '${t['hash']}'.toLowerCase(),
+    ],
+  );
 
   @override
   Future<String> link(Release release, bool Function(String) wanted) async {
@@ -267,15 +330,11 @@ class TorBox implements Debrid {
   }
 }
 
-class RealDebrid implements Debrid {
+class RealDebrid extends Debrid {
   RealDebrid(this.key);
   final String key;
 
   static const _api = 'https://api.real-debrid.com/rest/1.0';
-
-  /// How long a torrent added gets to show it was cached; replaced in tests.
-  @visibleForTesting
-  static Duration wait = const Duration(seconds: 1);
 
   Future<dynamic> _call(
     String method,
@@ -296,7 +355,7 @@ class RealDebrid implements Debrid {
       Future<Map> info() async => await _call('GET', 'torrents/info/$id');
       var torrent = await info();
       for (var i = 0; torrent['status'] == 'magnet_conversion' && i < 10; i++) {
-        await Future.delayed(wait);
+        await Future.delayed(debridWait);
         torrent = await info();
       }
       final files = torrent['files'] as List;
@@ -312,7 +371,7 @@ class RealDebrid implements Debrid {
       for (var i = 0; i < 3; i++) {
         torrent = await info();
         if (torrent['status'] == 'downloaded') break;
-        await Future.delayed(wait);
+        await Future.delayed(debridWait);
       }
       if (torrent['status'] != 'downloaded') throw StateError('Not cached');
       return (await _call('POST', 'unrestrict/link', {
@@ -320,6 +379,156 @@ class RealDebrid implements Debrid {
       }))['download'];
     } catch (_) {
       await _call('DELETE', 'torrents/delete/$id').catchError((_) {});
+      rethrow;
+    }
+  }
+}
+
+class Premiumize extends Debrid {
+  Premiumize(this.key);
+  final String key;
+
+  Future<Map> _post(String path, String body) async {
+    final answer = await _json(
+      http.Request('POST', Uri.parse('https://www.premiumize.me/api/$path'))
+        ..headers['Authorization'] = 'Bearer $key'
+        ..headers['Content-Type'] = 'application/x-www-form-urlencoded'
+        ..body = body,
+    );
+    if (answer['status'] != 'success') throw StateError('${answer['message']}');
+    return answer;
+  }
+
+  @override
+  Future<Set<String>> cached(List<String> hashes) => _inChunks(hashes, (
+    some,
+  ) async {
+    final has =
+        (await _post(
+              'cache/check',
+              [
+                for (final h in some)
+                  'items[]=${Uri.encodeQueryComponent('magnet:?xt=urn:btih:$h')}',
+              ].join('&'),
+            ))['response']
+            as List;
+    return [
+      for (final (i, h) in some.indexed)
+        if (has[i] == true) h,
+    ];
+  });
+
+  @override
+  Future<String> link(Release release, bool Function(String) wanted) async {
+    // Answers only for what's cached, and adds nothing to the account.
+    final answer = await _post(
+      'transfer/directdl',
+      'src=${Uri.encodeQueryComponent(release.magnet)}',
+    );
+    return _linkIn([
+      for (final f in answer['content'] as List? ?? const [])
+        (name: '${f['path']}', link: f['link']),
+    ], wanted);
+  }
+}
+
+class AllDebrid extends Debrid {
+  AllDebrid(this.key);
+  final String key;
+
+  Future<Map> _post(String path, Map<String, String> form) async {
+    final answer = await _json(
+      http.Request('POST', Uri.parse('https://api.alldebrid.com/v4/$path'))
+        ..headers['Authorization'] = 'Bearer $key'
+        ..bodyFields = form,
+    );
+    if (answer['status'] != 'success') {
+      throw StateError('${answer['error']?['message']}');
+    }
+    return answer['data'];
+  }
+
+  /// The files under [nodes]: a folder holds its own under `e`.
+  static Iterable<({String name, String? link})> _files(List nodes) sync* {
+    for (final node in nodes) {
+      if (node['e'] case final List inside) {
+        yield* _files(inside);
+      } else {
+        yield (name: '${node['n']}', link: node['l']);
+      }
+    }
+  }
+
+  @override
+  Future<String> link(Release release, bool Function(String) wanted) async {
+    final added =
+        ((await _post('magnet/upload', {
+                  'magnets[]': release.magnet,
+                }))['magnets']
+                as List)
+            .first;
+    if (added['error'] case final Map error) {
+      throw StateError('${error['message']}');
+    }
+    final id = '${added['id']}';
+    try {
+      if (added['ready'] != true) throw StateError('Not cached');
+      final held =
+          ((await _post('magnet/files', {'id[]': id}))['magnets'] as List)
+              .first;
+      final file = await _post('link/unlock', {
+        'link': _linkIn(_files(held['files'] as List).toList(), wanted),
+      });
+      return file['link'] ?? (throw StateError('Not ready yet'));
+    } catch (_) {
+      // Nothing is left downloading on the account.
+      await _post('magnet/delete', {'id': id}).catchError((_) => const {});
+      rethrow;
+    }
+  }
+}
+
+class DebridLink extends Debrid {
+  DebridLink(this.key);
+  final String key;
+
+  Future<dynamic> _call(
+    String method,
+    String path, [
+    Map<String, Object>? json,
+  ]) async {
+    final request = http.Request(
+      method,
+      Uri.parse('https://debrid-link.com/api/v2/$path'),
+    )..headers['Authorization'] = 'Bearer $key';
+    if (json != null) {
+      request
+        ..headers['Content-Type'] = 'application/json'
+        ..body = jsonEncode(json);
+    }
+    final answer = await _json(request);
+    if (answer['success'] != true) throw StateError('${answer['error']}');
+    return answer['value'];
+  }
+
+  @override
+  Future<String> link(Release release, bool Function(String) wanted) async {
+    final torrent = await _call('POST', 'seedbox/add', {
+      'url': release.magnet,
+      'wait': false,
+    });
+    try {
+      if (torrent['downloadPercent'] != 100) throw StateError('Not cached');
+      return _linkIn([
+        for (final f in torrent['files'] as List)
+          (name: '${f['name']}', link: f['downloadUrl']),
+      ], wanted);
+    } catch (_) {
+      // Nothing is left downloading on the account.
+      await _call(
+        'DELETE',
+        'seedbox/${torrent['id']}/remove',
+      ).catchError((_) => null);
       rethrow;
     }
   }
@@ -353,11 +562,28 @@ class PeerEngine {
     Release release,
     bool Function(String) wanted,
   ) async {
-    // A failed start is tried afresh next time.
-    final base = await (api ??= _start().catchError((Object e) {
+    try {
+      return await _stream(await _running(), release, wanted);
+    } on SocketException {
+      api = null; // it stopped, or was ended: started again
+    } on http.ClientException {
       api = null;
-      throw e;
-    }));
+    }
+    _current = null;
+    return _stream(await _running(), release, wanted);
+  }
+
+  /// Where rqbit answers, started unless it is already; a failed start is tried afresh next time.
+  static Future<String> _running() => api ??= _start().catchError((Object e) {
+    api = null;
+    throw e;
+  });
+
+  static Future<String> _stream(
+    String base,
+    Release release,
+    bool Function(String) wanted,
+  ) async {
     Future<dynamic> post(String path, [Object body = '']) => _json(
       http.Request('POST', Uri.parse('$base$path'))
         ..body = body is String ? body : jsonEncode(body)
@@ -542,7 +768,6 @@ class TorrentSource extends Source {
           _wholeSeason(held, r.title, season);
     }
 
-    final torbox = Debrid.saved.whereType<TorBox>().firstOrNull;
     final found = await Future.wait([
       for (final r in releases)
         if (holds(r) &&
@@ -553,14 +778,24 @@ class TorrentSource extends Source {
                 ).hasMatch(r.title)))
           r.page == null ? Future.value(r) : _seeded(r),
     ]);
-    final cached = torbox == null || found.isEmpty
-        ? const <String>{}
-        : await torbox
-              .cached(found.map((r) => r.hash))
-              .catchError((_) => <String>{});
-    // TorBox alone says up front what it can play; Real-Debrid only says so once one is tried.
+    // What each service has ready; null for one that only says so once a release is tried, or can't be asked now.
+    final hashes = [for (final r in found) r.hash];
+    final ready = hashes.isEmpty
+        ? const <Set<String>?>[]
+        : await Future.wait([
+            for (final debrid in Debrid.saved)
+              switch (debrid.cached(hashes)) {
+                final check? => check.then<Set<String>?>(
+                  (has) => has,
+                  onError: (_) => null,
+                ),
+                null => Future<Set<String>?>.value(),
+              },
+          ]);
+    final cached = {for (final has in ready) ...?has};
+    // With every service's word on what it can play, the rest is left out.
     final onlyCached =
-        torbox != null && Debrid.saved.length == 1 && !PeerEngine.available;
+        ready.isNotEmpty && !ready.contains(null) && !PeerEngine.available;
     final ranked = rankReleases(
       found,
       cached,
@@ -633,6 +868,8 @@ class TorrentSource extends Source {
   }) async {
     String q(String query, [String sort = '']) =>
         '$base/?page=rss&c=1_2&f=0&q=${Uri.encodeQueryComponent(query)}$sort';
+    Object? failure;
+    var answered = false;
     final pages = await Future.wait([
       for (final url in {
         for (final t in searchTitles(media, zip)) ...[
@@ -643,8 +880,21 @@ class TorrentSource extends Source {
           if (season > 1) q('$t S$season ${epNumber(n).padLeft(2, '0')}'),
         ],
       })
-        net.text(url).then(nyaaReleases, onError: (_) => <Release>[]),
+        net
+            .text(url)
+            .then(
+              (page) {
+                answered = true;
+                return nyaaReleases(page);
+              },
+              onError: (Object e) {
+                failure = e;
+                return <Release>[];
+              },
+            ),
     ]);
+    // Nyaa is down, rather than without the show.
+    if (!answered && failure != null) throw failure!;
     final seen = <String>{};
     return [
       for (final page in pages)
@@ -709,39 +959,43 @@ List<Release> rankReleases(
   Set<String> cached, {
   String? group,
 }) {
-  int resolution(Release r) => r.title.contains('1080')
-      ? 3
-      : r.title.contains('720')
-      ? 2
-      : r.title.contains('2160')
-      ? 1
-      : 0;
-  bool single(Release r) {
+  int flag(bool b) => b ? 1 : 0;
+  // What each is ranked by, the most telling first; read once each, as the sort compares a release many times.
+  List<int> rank(Release r) {
     final held = episodesIn(r.title);
-    return held.from != null && held.from == held.to;
+    return [
+      flag(cached.contains(r.hash)),
+      flag(group != null && r.group == group),
+      switch (r.curated) {
+        Curated.best => 2,
+        Curated.alt => 1,
+        null => 0,
+      },
+      flag(r.trusted),
+      r.title.contains('1080')
+          ? 3
+          : r.title.contains('720')
+          ? 2
+          : r.title.contains('2160')
+          ? 1
+          : 0,
+      flag(held.from != null && held.from == held.to), // a single episode
+      r.seeders,
+    ];
   }
 
-  int curation(Release r) => switch (r.curated) {
-    Curated.best => 2,
-    Curated.alt => 1,
-    null => 0,
-  };
-  int flag(bool b) => b ? 1 : 0;
-  return [
-    for (final r in releases)
-      if (r.seeders > 0 || cached.contains(r.hash)) r,
-  ]..sort(
-    (a, b) => [
-      flag(cached.contains(b.hash)) - flag(cached.contains(a.hash)),
-      flag(group != null && b.group == group) -
-          flag(group != null && a.group == group),
-      curation(b) - curation(a),
-      flag(b.trusted) - flag(a.trusted),
-      resolution(b) - resolution(a),
-      flag(single(b)) - flag(single(a)),
-      b.seeders - a.seeders,
-    ].firstWhere((c) => c != 0, orElse: () => 0),
-  );
+  final ranked =
+      [
+        for (final r in releases)
+          if (r.seeders > 0 || cached.contains(r.hash)) (r, rank(r)),
+      ]..sort((a, b) {
+        for (var i = 0; i < a.$2.length; i++) {
+          final order = b.$2[i] - a.$2[i];
+          if (order != 0) return order;
+        }
+        return 0;
+      });
+  return [for (final (r, _) in ranked) r];
 }
 
 String _label(Release r, bool cached) => [

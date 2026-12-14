@@ -189,6 +189,34 @@ class DeskHome extends StatelessWidget {
           )),
           seeAll: const SearchFilters(sort: 'TRENDING_DESC'),
         );
+      case HomeSection.behind:
+        if (!Tracker.signedIn) return const SizedBox.shrink();
+        return SwapFuture(
+          future: feed.lists,
+          builder: (context, snap) {
+            final current = snap.data?['CURRENT'] ?? const [];
+            final season = AniList.currentSeason;
+            return FutureBuilder(
+              future: needsReleased(current, season) ? feed.released : null,
+              builder: (context, released) {
+                final behind = behindOn(
+                  current,
+                  released.data ?? const [],
+                  season: season,
+                );
+                return behind.isEmpty
+                    ? const SizedBox.shrink()
+                    : DeskRow(
+                        section.label,
+                        [for (final b in behind) b.media],
+                        onChanged: onReload,
+                        onHide: () => _hide(context, section),
+                        subtitles: [for (final b in behind) behindLabel(b)],
+                      );
+              },
+            );
+          },
+        );
       case HomeSection.airing || HomeSection.watching || HomeSection.planning:
         if (!Tracker.signedIn) return const SizedBox.shrink();
         return SwapFuture(

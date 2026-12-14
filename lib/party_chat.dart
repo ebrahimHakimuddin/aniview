@@ -153,6 +153,11 @@ class _Floating {
   final String emoji;
   final AnimationController controller;
 
+  /// Fades out as it rises, slowly at first.
+  late final Animation<double> opacity = controller.drive(
+    Animatable.fromCallback((t) => (1 - t * t).clamp(0.0, 1.0)),
+  );
+
   /// Sideways sway, -1 to 1.
   final double drift;
 }
@@ -307,44 +312,48 @@ class _PartyChatOverlayState extends State<PartyChatOverlay>
               top: clear.top,
               bottom: clear.bottom,
               width: 96 * scale,
-              child: LayoutBuilder(
-                builder: (context, box) => Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    for (final f in _floating)
-                      AnimatedBuilder(
-                        key: ObjectKey(f),
-                        animation: f.controller,
-                        builder: (context, child) {
-                          final t = Curves.easeOut.transform(
-                            f.controller.value,
-                          );
-                          return Positioned(
-                            bottom: t * box.maxHeight * .8,
-                            left:
-                                box.maxWidth / 2 -
-                                24 * scale +
+              // They move every frame: on a layer of their own, without laying anything out again.
+              child: RepaintBoundary(
+                child: LayoutBuilder(
+                  builder: (context, box) => Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      for (final f in _floating)
+                        Positioned(
+                          key: ObjectKey(f),
+                          bottom: 0,
+                          left: box.maxWidth / 2 - 24 * scale,
+                          child: AnimatedBuilder(
+                            animation: f.controller,
+                            builder: (context, child) => Transform.translate(
+                              offset: Offset(
                                 sin(f.controller.value * pi * 2) *
                                     12 *
                                     f.drift *
                                     scale,
-                            child: Opacity(
-                              opacity:
-                                  (1 - f.controller.value * f.controller.value)
-                                      .clamp(0.0, 1.0),
+                                -Curves.easeOut.transform(f.controller.value) *
+                                    box.maxHeight *
+                                    .8,
+                              ),
                               child: child,
                             ),
-                          );
-                        },
-                        child: Semantics(
-                          label: partyReactionNames[f.emoji],
-                          child: Text(
-                            f.emoji,
-                            style: TextStyle(fontSize: 40 * scale, height: 1.2),
+                            child: FadeTransition(
+                              opacity: f.opacity,
+                              child: Semantics(
+                                label: partyReactionNames[f.emoji],
+                                child: Text(
+                                  f.emoji,
+                                  style: TextStyle(
+                                    fontSize: 40 * scale,
+                                    height: 1.2,
+                                  ),
+                                ),
+                              ),
+                            ),
                           ),
                         ),
-                      ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),

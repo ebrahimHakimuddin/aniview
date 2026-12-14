@@ -628,7 +628,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ? 'Finds episodes on Nyaa. Without a debrid service they play peer to peer, '
                     'and others in the swarm see your IP address'
               : 'Finds episodes on Nyaa and plays them through your debrid service. '
-                    'Add a TorBox or Real-Debrid key below',
+                    'Add a service\'s key below',
         ),
         value: Settings.torrents,
         onChanged: (v) {
@@ -638,41 +638,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
         },
       ),
       if (Settings.torrents)
-        for (final (name, get, set) in [
-          (
-            'TorBox',
-            () => Settings.torboxKey,
-            (String v) => Settings.torboxKey = v,
-          ),
-          (
-            'Real-Debrid',
-            () => Settings.realDebridKey,
-            (String v) => Settings.realDebridKey = v,
-          ),
-        ])
+        for (final service in DebridService.values)
           ListTile(
             leading: const Icon(Icons.bolt_rounded),
-            title: Text(name),
+            title: Text(service.label),
             subtitle: Text(
-              get().isEmpty
+              Settings.debridKey(service).isEmpty
                   ? 'Add your API key to play cached torrents at once'
                   : 'API key saved',
             ),
-            onTap: () => _debridKey(name, get(), set),
+            onTap: () => _debridKey(service),
           ),
     ]),
   ];
 
-  Future<void> _debridKey(
-    String name,
-    String current,
-    void Function(String) save,
-  ) async {
+  Future<void> _debridKey(DebridService service) async {
+    final current = Settings.debridKey(service);
     final key = TextEditingController(text: current);
     final saved = await showDialog<String>(
       context: context,
       builder: (context) => PanelDialog(
-        title: Text('$name API key'),
+        title: Text('${service.label} API key'),
         content: TextField(
           controller: key,
           autofocus: true,
@@ -698,7 +684,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     );
     if (saved == null || !mounted) return;
-    save(saved);
+    Settings.setDebridKey(service, saved);
     Sites.reload(); // the Torrents site is listed only with a key
     setState(() {});
   }
@@ -897,6 +883,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         value: Settings.externalPlayer,
         onChanged: (v) => setState(() => Settings.externalPlayer = v),
+      ),
+    if (Pip.available && !isTv)
+      SwitchListTile(
+        title: const Text('Picture in picture'),
+        subtitle: Text(
+          isDesktop
+              ? 'A button in the player (or P) shrinks it to a small window above the others'
+              : 'Playing goes on in a small window when you leave the app, or tap its button in the player',
+        ),
+        value: Settings.pip,
+        onChanged: (v) => setState(() => Settings.pip = v),
       ),
     if (!isTv && !isDesktop)
       SwitchListTile(

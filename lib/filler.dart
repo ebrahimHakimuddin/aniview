@@ -68,27 +68,42 @@ class Filler {
     return DateTime.now().difference(at) < _keep ? json : null;
   }
 
+  /// [_shows] as last read, and the saved text it was read from.
+  static (String, List<(String, String)>)? _listed;
+  static DateTime _listedUntil = DateTime(0);
+
   /// Every show the site lists, as (slug, name).
   static Future<List<(String, String)>> _shows(
     SharedPreferences prefs,
     Net net,
   ) async {
-    if (_fresh(prefs.getString('filler_shows')) case final Map saved) {
-      return [
+    final text = prefs.getString('filler_shows');
+    if (_listed case (final read, final shows)
+        when read == text && DateTime.now().isBefore(_listedUntil)) {
+      return shows;
+    }
+    if (_fresh(text) case final Map saved) {
+      final shows = [
         for (final [slug, name] in saved['shows'] as List)
           (slug as String, name as String),
       ];
+      _listed = (text!, shows);
+      _listedUntil = DateTime.fromMillisecondsSinceEpoch(
+        saved['at'] as int? ?? 0,
+      ).add(_keep);
+      return shows;
     }
     final shows = showList(await net.text('$_site/shows'));
-    await prefs.setString(
-      'filler_shows',
-      jsonEncode({
-        'at': DateTime.now().millisecondsSinceEpoch,
-        'shows': [
-          for (final (slug, name) in shows) [slug, name],
-        ],
-      }),
-    );
+    final now = DateTime.now();
+    final json = jsonEncode({
+      'at': now.millisecondsSinceEpoch,
+      'shows': [
+        for (final (slug, name) in shows) [slug, name],
+      ],
+    });
+    await prefs.setString('filler_shows', json);
+    _listed = (json, shows);
+    _listedUntil = now.add(_keep);
     return shows;
   }
 
@@ -117,25 +132,48 @@ String _unescape(String s) => s
 /// that reads like its English or romaji title.
 @visibleForTesting
 String? showSlug(List<(String, String)> shows, Map media) {
+  final names = _Names.of(shows);
+  final titles = {for (final t in Filler.titlesOf(media)) _Names.norm(t)};
+  // Its own name first: "One Pace (One Piece)" is another show that only mentions it.
+  for (final places in [names.own, names.other]) {
+    int? first; // in the list's order, whichever title it's found by
+    for (final title in titles) {
+      final place = places[title];
+      if (place != null && (first == null || place < first)) first = place;
+    }
+    if (first != null) return shows[first].$1;
+  }
+  return null;
+}
+
+/// A show list's names, normalized once, with the place of the first show that goes by each.
+class _Names {
+  _Names(List<(String, String)> shows) {
+    for (final (i, (_, name)) in shows.indexed) {
+      final match = _parts.firstMatch(name)!;
+      if (match[1] case final n?) own.putIfAbsent(norm(n), () => i);
+      if (match[2] case final n?) other.putIfAbsent(norm(n), () => i);
+    }
+  }
+
+  /// Kept for as long as the list is.
+  static _Names of(List<(String, String)> shows) =>
+      _known[shows] ??= _Names(shows);
+  static final _known = Expando<_Names>();
+
+  static final _parts = RegExp(r'^(.*?)\s*(?:\((.*)\))?$');
+  static final _punctuation = RegExp(r'[^a-z0-9]');
+
+  /// By the name itself, and by the one it gives in brackets.
+  final own = <String, int>{}, other = <String, int>{};
+
   // Spelling aside: "Shippuuden" is "Shippuden", "Kyou" is "Kyo", punctuation and case don't count.
-  String norm(String s) => s
+  static String norm(String s) => s
       .toLowerCase()
-      .replaceAll(RegExp(r'[^a-z0-9]'), '')
+      .replaceAll(_punctuation, '')
       .replaceAll('uu', 'u')
       .replaceAll('ou', 'o')
       .replaceAll('oo', 'o');
-  final titles = {for (final t in Filler.titlesOf(media)) norm(t)};
-  final names = [
-    for (final (slug, name) in shows)
-      (slug, RegExp(r'^(.*?)\s*(?:\((.*)\))?$').firstMatch(name)!),
-  ];
-  // Its own name first: "One Pace (One Piece)" is another show that only mentions it.
-  for (final group in [1, 2]) {
-    for (final (slug, name) in names) {
-      if (name[group] case final n? when titles.contains(norm(n))) return slug;
-    }
-  }
-  return null;
 }
 
 /// A show page's filler and mixed episodes by number.

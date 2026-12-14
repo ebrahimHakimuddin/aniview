@@ -6,36 +6,41 @@ import 'states.dart';
 import 'tv.dart';
 import 'ui.dart';
 
-const changelogVersion = '2.7.0';
+const changelogVersion = '2.8.0-beta.1';
 
 /// One change worth telling the person about: a short [title] and a sentence of [body].
 typedef ChangelogEntry = ({IconData icon, String title, String body});
 
 const changelogHighlights = <ChangelogEntry>[
   (
-    icon: Icons.groups_rounded,
-    title: 'Watch parties',
-    body: 'Start a party, share the invite or its QR code, and everyone plays, pauses and seeks together, with chat and reactions. Bring the TV in from your phone.',
+    icon: Icons.folder_open_rounded,
+    title: 'Your downloads play first',
+    body: 'A downloaded episode plays from its download even when you’re online. Videos you already have work too: put them in the download folder on desktop, or choose one from an episode’s menu.',
+  ),
+  (
+    icon: Icons.picture_in_picture_alt_rounded,
+    title: 'Picture in picture',
+    body: 'Keep watching in a small window, on Android and desktop. Turn it on in Settings → Playback.',
   ),
   (
     icon: Icons.hub_rounded,
-    title: 'Torrents',
-    body: 'Find releases on Nyaa, with SeaDex’s best picks first. Stream them through TorBox or Real-Debrid, or straight from peers on desktop. The group you played last is remembered for each show.',
+    title: 'More debrid services',
+    body: 'Torrents also play through Premiumize, AllDebrid and Debrid-Link, and ride out a busy service.',
   ),
   (
-    icon: Icons.auto_awesome_rounded,
-    title: 'Anime4K upscaling',
-    body: 'Sharpen lower-resolution episodes in the player, on desktop and Android.',
+    icon: Icons.forum_rounded,
+    title: 'Discussions and AniList',
+    body: 'Start an episode’s discussion when nobody has yet, and open any show’s AniList page from its own.',
   ),
   (
-    icon: Icons.tune_rounded,
-    title: 'UI/UX enhancements',
-    body: 'Sync subtitles from the player, select several downloads at once, and find settings in tidy groups.',
+    icon: Icons.unfold_more_rounded,
+    title: 'Foldables',
+    body: 'Open or close the fold and the page stays where it was, laid out for the new screen. On an iPhone Duo the menu sits under the clock.',
   ),
   (
     icon: Icons.bolt_rounded,
-    title: 'Faster, and fixed',
-    body: 'Home, search, the player and downloads redraw far less. Every source plays and downloads again, Anikoto is back, and posters stay cached between launches.',
+    title: 'Behind this season, and fixes',
+    body: 'A new Home row for airing shows you haven’t caught up on: switch it on in Settings’ home sections. Shows know their list status when reopened, See all scrolls on TV, and on Windows fullscreen covers the whole screen and the video no longer flashes black. The app is also faster throughout.',
   ),
 ];
 

@@ -167,8 +167,14 @@ class MyListScreen extends StatefulWidget {
 class _MyListScreenState extends State<MyListScreen> {
   String status = 'CURRENT';
 
-  /// Shows picked for a bulk edit.
+  /// Shows picked for a bulk edit. Only entering or leaving picking rebuilds the page; the cards and the bar listen
+  /// for the rest.
   final picking = Picking();
+  bool _picking = false;
+
+  void _pickingChanged() {
+    if (picking.active != _picking) setState(() => _picking = picking.active);
+  }
 
   void _toggle(Map media) {
     if (picking.toggle(media)) selectionTick();
@@ -213,31 +219,34 @@ class _MyListScreenState extends State<MyListScreen> {
   /// Replaces the headline while picking: how many, and what to do with them.
   Widget _selectionBar(List shown) => Padding(
     padding: EdgeInsets.fromLTRB(side - 8, isTv ? 16 : 4, side - 8, 0),
-    child: SelectionBar(
-      count: picking.count,
-      busy: picking.busy,
-      onDone: picking.clear,
-      onAll: () => picking.selectAll(shown.cast<Map>()),
-      actions: [
-        IconButton(
-          tooltip: 'Change status',
-          onPressed: picking.busy ? null : _changeStatus,
-          icon: const Icon(Icons.drive_file_move_outline),
-        ),
-        IconButton(
-          tooltip: 'Remove from list',
-          color: scheme.error,
-          onPressed: picking.busy ? null : _remove,
-          icon: const Icon(Icons.delete_outline_rounded),
-        ),
-      ],
+    child: ListenableBuilder(
+      listenable: picking,
+      builder: (context, _) => SelectionBar(
+        count: picking.count,
+        busy: picking.busy,
+        onDone: picking.clear,
+        onAll: () => picking.selectAll(shown.cast<Map>()),
+        actions: [
+          IconButton(
+            tooltip: 'Change status',
+            onPressed: picking.busy ? null : _changeStatus,
+            icon: const Icon(Icons.drive_file_move_outline),
+          ),
+          IconButton(
+            tooltip: 'Remove from list',
+            color: scheme.error,
+            onPressed: picking.busy ? null : _remove,
+            icon: const Icon(Icons.delete_outline_rounded),
+          ),
+        ],
+      ),
     ),
   );
 
   @override
   void initState() {
     super.initState();
-    picking.addListener(() => setState(() {}));
+    picking.addListener(_pickingChanged);
     Analytics.screen('/list', title: 'My list');
   }
 
@@ -324,17 +333,19 @@ class _MyListScreenState extends State<MyListScreen> {
                                 (context, i) => FadeIn(
                                   key: ValueKey((status, i)),
                                   index: i,
-                                  child: PosterCard(
-                                    shown[i],
-                                    autofocus: isTv && i == 0,
-                                    onBack: widget.onChanged,
-                                    selected: picking.active
-                                        ? picking.has(shown[i])
-                                        : null,
-                                    onTap: picking.active
-                                        ? () => _toggle(shown[i])
-                                        : null,
-                                    onLongPress: () => _toggle(shown[i]),
+                                  child: Watch(
+                                    listenable: picking,
+                                    value: () => picking.stateOf(shown[i]),
+                                    builder: (context, selected) => PosterCard(
+                                      shown[i],
+                                      autofocus: isTv && i == 0,
+                                      onBack: widget.onChanged,
+                                      selected: selected,
+                                      onTap: selected == null
+                                          ? null
+                                          : () => _toggle(shown[i]),
+                                      onLongPress: () => _toggle(shown[i]),
+                                    ),
                                   ),
                                 ),
                               ),
@@ -405,13 +416,18 @@ class RecentlyWatchedScreen extends StatefulWidget {
 class _RecentlyWatchedScreenState extends State<RecentlyWatchedScreen> {
   late Future<List<WatchRecord>> records = WatchHistory.all();
 
-  /// Shows picked.
+  /// Shows picked. As on My list, only entering or leaving picking rebuilds the page.
   final picking = Picking();
+  bool _picking = false;
+
+  void _pickingChanged() {
+    if (picking.active != _picking) setState(() => _picking = picking.active);
+  }
 
   @override
   void initState() {
     super.initState();
-    picking.addListener(() => setState(() {}));
+    picking.addListener(_pickingChanged);
     Analytics.screen('/recent', title: 'Recently watched');
   }
 
@@ -487,26 +503,32 @@ class _RecentlyWatchedScreenState extends State<RecentlyWatchedScreen> {
                     color: scheme.surface,
                     child: Padding(
                       padding: EdgeInsets.fromLTRB(side - 8, 4, side - 8, 0),
-                      child: SelectionBar(
-                        count: picking.count,
-                        busy: picking.busy,
-                        onDone: picking.clear,
-                        onAll: () =>
-                            picking.selectAll([for (final r in list) r.media]),
-                        actions: [
-                          if (Tracker.signedIn)
+                      child: ListenableBuilder(
+                        listenable: picking,
+                        builder: (context, _) => SelectionBar(
+                          count: picking.count,
+                          busy: picking.busy,
+                          onDone: picking.clear,
+                          onAll: () => picking.selectAll([
+                            for (final r in list) r.media,
+                          ]),
+                          actions: [
+                            if (Tracker.signedIn)
+                              IconButton(
+                                tooltip: 'Change status',
+                                onPressed: picking.busy ? null : _changeStatus,
+                                icon: const Icon(Icons.drive_file_move_outline),
+                              ),
                             IconButton(
-                              tooltip: 'Change status',
-                              onPressed: picking.busy ? null : _changeStatus,
-                              icon: const Icon(Icons.drive_file_move_outline),
+                              tooltip: 'Remove from recently watched',
+                              color: scheme.error,
+                              onPressed: picking.busy ? null : _remove,
+                              icon: const Icon(
+                                Icons.history_toggle_off_rounded,
+                              ),
                             ),
-                          IconButton(
-                            tooltip: 'Remove from recently watched',
-                            color: scheme.error,
-                            onPressed: picking.busy ? null : _remove,
-                            icon: const Icon(Icons.history_toggle_off_rounded),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -568,17 +590,23 @@ class _RecentlyWatchedScreenState extends State<RecentlyWatchedScreen> {
                     final r = list[i];
                     return FadeIn(
                       index: i,
-                      child: PosterCard(
-                        r.media,
-                        subtitle:
-                            'EP ${epNumber(r.episode)}'
-                            '${r.position > Duration.zero ? ' · ${formatDuration(r.position)}' : ''}',
-                        autofocus: isTv && i == 0,
-                        onBack: () =>
-                            setState(() => records = WatchHistory.all()),
-                        selected: picking.active ? picking.has(r.media) : null,
-                        onTap: picking.active ? () => _toggle(r.media) : null,
-                        onLongPress: () => _toggle(r.media),
+                      child: Watch(
+                        listenable: picking,
+                        value: () => picking.stateOf(r.media),
+                        builder: (context, selected) => PosterCard(
+                          r.media,
+                          subtitle:
+                              'EP ${epNumber(r.episode)}'
+                              '${r.position > Duration.zero ? ' · ${formatDuration(r.position)}' : ''}',
+                          autofocus: isTv && i == 0,
+                          onBack: () =>
+                              setState(() => records = WatchHistory.all()),
+                          selected: selected,
+                          onTap: selected == null
+                              ? null
+                              : () => _toggle(r.media),
+                          onLongPress: () => _toggle(r.media),
+                        ),
                       ),
                     );
                   },

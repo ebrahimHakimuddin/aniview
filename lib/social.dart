@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'analytics.dart';
 import 'anilist.dart';
+import 'platform.dart';
 import 'sources.dart';
 import 'states.dart';
 import 'tracker.dart';
@@ -30,7 +31,8 @@ Map? threadForEpisode(List threads, num episode) =>
       return range != null && range.$1 <= episode && episode <= range.$2;
     }).firstOrNull;
 
-/// Opens [episode]'s AniList discussion, after a spoiler warning when it's past [progress].
+/// Opens [episode]'s AniList discussion, after a spoiler warning when it's past [progress]; one nobody has started
+/// yet can be started from here.
 Future<void> openEpisodeDiscussion(
   BuildContext context,
   Map media,
@@ -40,18 +42,190 @@ Future<void> openEpisodeDiscussion(
   final id = media['id'];
   if (id is! int) return showError(context, "AniList doesn't have this show");
   try {
-    final thread = threadForEpisode(await AniList.releaseThreads(id), episode);
+    final thread =
+        threadForEpisode(await AniList.releaseThreads(id), episode) ??
+        // Someone may have started it since: a new episode's appears within minutes.
+        threadForEpisode(
+          await AniList.releaseThreads(id, fresh: true),
+          episode,
+        );
     if (!context.mounted) return;
-    if (thread == null) {
-      return showError(
-        context,
-        'No discussion for Episode ${epNumber(episode)} on AniList',
-      );
-    }
+    if (thread == null) return await _noDiscussionYet(context, media, episode);
     await openThread(context, thread, spoilersPast: progress);
   } catch (e) {
     if (context.mounted) showError(context, e);
   }
+}
+
+/// What AniList calls [episode]'s discussion.
+String discussionTitle(Map media, num episode) =>
+    '[Spoilers] ${media['title']?['english'] ?? media['title']?['romaji'] ?? titleOf(media)}'
+    ' - Episode ${epNumber(episode)} Discussion';
+
+/// AniList's page of [media]; [tab] is one of its own ("social", "characters", "staff", "reviews").
+String anilistPage(Map media, [String? tab]) =>
+    'https://anilist.co/anime/${media['id']}${tab == null ? '' : '/show/$tab'}';
+
+Future<void> openLink(BuildContext context, String url) async {
+  try {
+    await AndroidApp.open(url);
+  } catch (e) {
+    if (context.mounted) showError(context, e);
+  }
+}
+
+/// Nobody has started [episode]'s discussion: start it here, or look elsewhere.
+Future<void> _noDiscussionYet(
+  BuildContext context,
+  Map media,
+  num episode,
+) async {
+  // Before it airs there's nothing to discuss.
+  final newest = Show(media).newestOut;
+  final out = newest == null || episode <= newest;
+  final title = titleOf(media);
+  final chosen = await showSheet<VoidCallback>(
+    context,
+    (sheet) => SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          sheetTitle(
+            sheet,
+            out
+                ? 'Episode ${epNumber(episode)} has no discussion yet'
+                : "Episode ${epNumber(episode)} isn't out yet",
+            subtitle: title,
+          ),
+          if (out && Tracker.anilistSignedIn)
+            ListTile(
+              autofocus: true,
+              leading: const Icon(Icons.add_comment_outlined),
+              title: const Text('Start it'),
+              subtitle: const Text('Posted on AniList, under your name'),
+              onTap: () => Navigator.pop(
+                sheet,
+                () => _startDiscussion(context, media, episode),
+              ),
+            ),
+          ListTile(
+            leading: const Icon(Icons.open_in_new_rounded),
+            title: const Text('Open on AniList'),
+            subtitle: out && !Tracker.anilistSignedIn
+                ? const Text(
+                    'Sign in with AniList in Settings to start one here',
+                  )
+                : null,
+            onTap: () => Navigator.pop(
+              sheet,
+              () => openLink(context, anilistPage(media, 'social')),
+            ),
+          ),
+          ListTile(
+            leading: const Icon(Icons.travel_explore_rounded),
+            title: const Text('Look on r/anime'),
+            onTap: () => Navigator.pop(
+              sheet,
+              () => openLink(
+                context,
+                '${Uri.https('www.reddit.com', '/r/anime/search', {'q': '${media['title']?['romaji'] ?? title} episode ${epNumber(episode)} discussion', 'restrict_sr': '1', 'sort': 'new'})}',
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
+      ),
+    ),
+  );
+  if (context.mounted) chosen?.call();
+}
+
+/// Asks for the first post, starts [episode]'s discussion with it, and opens it.
+Future<void> _startDiscussion(
+  BuildContext context,
+  Map media,
+  num episode,
+) async {
+  final thread = await showDialog<Map>(
+    context: context,
+    builder: (_) => _StartDiscussion(media, episode),
+  );
+  if (thread != null && context.mounted) await openThread(context, thread);
+}
+
+class _StartDiscussion extends StatefulWidget {
+  const _StartDiscussion(this.media, this.episode);
+
+  final Map media;
+  final num episode;
+
+  @override
+  State<_StartDiscussion> createState() => _StartDiscussionState();
+}
+
+class _StartDiscussionState extends State<_StartDiscussion> {
+  final input = TextEditingController();
+  bool sending = false;
+  String? error;
+
+  @override
+  void dispose() {
+    input.dispose();
+    super.dispose();
+  }
+
+  Future<void> _post() async {
+    setState(() {
+      sending = true;
+      error = null;
+    });
+    try {
+      final thread = await AniList.startDiscussion(
+        widget.media['id'],
+        discussionTitle(widget.media, widget.episode),
+        input.text.trim(),
+      );
+      if (mounted) Navigator.pop(context, thread);
+    } catch (e) {
+      // Kept open, with what was written.
+      if (mounted) {
+        setState(() {
+          sending = false;
+          error = friendlyError(e);
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => PanelDialog(
+    title: Text('Discuss Episode ${epNumber(widget.episode)}'),
+    content: TextField(
+      controller: input,
+      autofocus: true,
+      minLines: 4,
+      maxLines: 10,
+      textCapitalization: TextCapitalization.sentences,
+      decoration: InputDecoration(
+        hintText: 'What did you think of it?',
+        helperText: 'Everyone on AniList can read this',
+        errorText: error,
+        errorMaxLines: 3,
+      ),
+      onChanged: (_) => setState(() {}),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
+      ),
+      FilledButton(
+        onPressed: sending || input.text.trim().isEmpty ? null : _post,
+        child: Text(sending ? 'Posting…' : 'Post'),
+      ),
+    ],
+  );
 }
 
 /// Opens [thread]; an episode discussion past [spoilersPast] episodes asks first.
@@ -146,30 +320,28 @@ class ThreadScreen extends StatefulWidget {
 
 class _ThreadScreenState extends State<ThreadScreen> {
   final comments = <Map>[];
-  final input = TextEditingController();
   int page = 0;
-  bool more = true, loading = false, sending = false;
+  bool more = true, loading = false;
   Object? error;
-
-  /// Why the last post failed, shown under the comment field.
-  String? postError;
 
   /// The comment being replied to; null posts to the thread.
   Map? replyTo;
 
   int get id => widget.thread['id'];
 
+  /// What the thread opens with; null until it's here, and when AniList didn't say.
+  late Map? opening = widget.thread['body'] is String ? widget.thread : null;
+
   @override
   void initState() {
     super.initState();
     Analytics.screen('/thread', title: 'Discussion');
+    if (opening == null) {
+      AniList.threadOpening(id).then((o) {
+        if (mounted) setState(() => opening = o);
+      }, onError: (_) {});
+    }
     _load();
-  }
-
-  @override
-  void dispose() {
-    input.dispose();
-    super.dispose();
   }
 
   Future<void> _load() async {
@@ -193,38 +365,15 @@ class _ThreadScreenState extends State<ThreadScreen> {
     }
   }
 
-  Future<void> _send() async {
-    final text = input.text.trim();
-    if (text.isEmpty || sending) return;
-    setState(() {
-      sending = true;
-      postError = null;
-    });
-    try {
-      final posted = await AniList.postComment(
-        id,
-        text,
-        parent: replyTo?['id'] as int?,
-      );
-      if (!mounted) return;
-      // Shown where you'll see it: under its comment, or at the top.
-      setState(() {
-        if (replyTo case final parent?) {
-          (parent['childComments'] ??= []).add(posted);
-        } else {
-          comments.insert(0, posted);
-        }
-        replyTo = null;
-        input.clear();
-      });
-      FocusScope.of(context).unfocus();
-      showSuccess(context, 'Comment posted');
-    } catch (e) {
-      if (mounted) setState(() => postError = friendlyError(e));
-    } finally {
-      if (mounted) setState(() => sending = false);
+  /// Shows what was [posted] where you'll see it: under its comment, or at the top.
+  void _posted(Map posted) => setState(() {
+    if (replyTo case final parent?) {
+      (parent['childComments'] ??= []).add(posted);
+    } else {
+      comments.insert(0, posted);
     }
-  }
+    replyTo = null;
+  });
 
   Future<void> _like(Map comment) async {
     try {
@@ -259,14 +408,70 @@ class _ThreadScreenState extends State<ThreadScreen> {
                 side,
                 24 + (signedIn ? 0 : MediaQuery.paddingOf(context).bottom),
               ),
-              itemCount: comments.length + 1,
-              itemBuilder: (context, i) =>
-                  i < comments.length ? _comment(comments[i], 0) : _footer(),
+              itemCount: comments.length + 2,
+              itemBuilder: (context, i) => i == 0
+                  ? _opening()
+                  : i <= comments.length
+                  ? _comment(comments[i - 1], 0)
+                  : _footer(),
             ),
           ),
-          if (signedIn) _composer(),
+          if (signedIn)
+            _Composer(
+              thread: id,
+              replyTo: replyTo,
+              onCancelReply: () => setState(() => replyTo = null),
+              onPosted: _posted,
+            ),
         ],
       ),
+    );
+  }
+
+  /// The post the comments answer.
+  Widget _opening() {
+    final text = (opening?['body'] as String? ?? '').trim();
+    if (text.isEmpty) return const SizedBox.shrink();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 12),
+        _author(opening!),
+        Padding(
+          padding: const EdgeInsets.only(top: 6, bottom: 16),
+          child: CommentText(text),
+        ),
+        Divider(height: 1, color: hairline),
+      ],
+    );
+  }
+
+  /// Who wrote a comment or the thread's opening, and how long ago.
+  Widget _author(Map c) {
+    final text = Theme.of(context).textTheme;
+    final user = c['user'] as Map?;
+    final avatar = user?['avatar']?['medium'] as String?;
+    return Row(
+      children: [
+        CircleAvatar(
+          radius: 14,
+          backgroundColor: scheme.surfaceContainerHighest,
+          backgroundImage: avatar == null ? null : NetworkImage(avatar),
+        ),
+        const SizedBox(width: 8),
+        Flexible(
+          child: Text(
+            user?['name'] as String? ?? 'Someone',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: text.titleSmall,
+          ),
+        ),
+        Text(
+          ' · ${_since(c['createdAt'] as int?)}',
+          style: text.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+        ),
+      ],
     );
   }
 
@@ -298,9 +503,6 @@ class _ThreadScreenState extends State<ThreadScreen> {
 
   /// A comment, its like and reply buttons, and its replies indented under it (up to four deep).
   Widget _comment(Map c, int depth) {
-    final text = Theme.of(context).textTheme;
-    final user = c['user'] as Map?;
-    final avatar = user?['avatar']?['medium'] as String?;
     final replies = (c['childComments'] as List?)?.cast<Map>() ?? const [];
     final indent = depth > 0 && depth <= 4;
     final liked = c['isLiked'] == true;
@@ -318,28 +520,7 @@ class _ThreadScreenState extends State<ThreadScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              CircleAvatar(
-                radius: 14,
-                backgroundColor: scheme.surfaceContainerHighest,
-                backgroundImage: avatar == null ? null : NetworkImage(avatar),
-              ),
-              const SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  user?['name'] as String? ?? 'Someone',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: text.titleSmall,
-                ),
-              ),
-              Text(
-                ' · ${_since(c['createdAt'] as int?)}',
-                style: text.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-              ),
-            ],
-          ),
+          _author(c),
           Padding(
             padding: const EdgeInsets.only(top: 6),
             child: CommentText(c['comment'] as String? ?? ''),
@@ -376,8 +557,69 @@ class _ThreadScreenState extends State<ThreadScreen> {
       ),
     );
   }
+}
 
-  Widget _composer() => Material(
+/// The comment field at the foot of a thread. What's typed in it, and how posting it goes, is its own: typing doesn't
+/// rebuild the comments above.
+class _Composer extends StatefulWidget {
+  const _Composer({
+    required this.thread,
+    required this.replyTo,
+    required this.onCancelReply,
+    required this.onPosted,
+  });
+
+  final int thread;
+
+  /// The comment being replied to; null posts to the thread.
+  final Map? replyTo;
+  final VoidCallback onCancelReply;
+  final ValueChanged<Map> onPosted;
+
+  @override
+  State<_Composer> createState() => _ComposerState();
+}
+
+class _ComposerState extends State<_Composer> {
+  final input = TextEditingController();
+  bool sending = false;
+
+  /// Why the last post failed, shown under the comment field.
+  String? postError;
+
+  @override
+  void dispose() {
+    input.dispose();
+    super.dispose();
+  }
+
+  Future<void> _send() async {
+    final text = input.text.trim();
+    if (text.isEmpty || sending) return;
+    setState(() {
+      sending = true;
+      postError = null;
+    });
+    try {
+      final posted = await AniList.postComment(
+        widget.thread,
+        text,
+        parent: widget.replyTo?['id'] as int?,
+      );
+      if (!mounted) return;
+      widget.onPosted(posted);
+      setState(input.clear);
+      FocusScope.of(context).unfocus();
+      showSuccess(context, 'Comment posted');
+    } catch (e) {
+      if (mounted) setState(() => postError = friendlyError(e));
+    } finally {
+      if (mounted) setState(() => sending = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Material(
     color: scheme.surfaceContainer,
     child: SafeArea(
       top: false,
@@ -386,7 +628,7 @@ class _ThreadScreenState extends State<ThreadScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (replyTo case final parent?)
+            if (widget.replyTo case final parent?)
               Row(
                 children: [
                   Expanded(
@@ -397,7 +639,7 @@ class _ThreadScreenState extends State<ThreadScreen> {
                   ),
                   IconButton(
                     tooltip: 'Cancel reply',
-                    onPressed: () => setState(() => replyTo = null),
+                    onPressed: widget.onCancelReply,
                     icon: const Icon(Icons.close_rounded, size: 18),
                   ),
                 ],
@@ -412,7 +654,7 @@ class _ThreadScreenState extends State<ThreadScreen> {
                     textCapitalization: TextCapitalization.sentences,
                     onChanged: (_) => setState(() => postError = null),
                     decoration: InputDecoration(
-                      hintText: replyTo == null
+                      hintText: widget.replyTo == null
                           ? 'Add a comment'
                           : 'Write a reply',
                       errorText: postError,
@@ -460,57 +702,96 @@ class _CommentTextState extends State<CommentText> {
 
   static final _spoiler = RegExp(r'~!([\s\S]*?)!~');
 
+  static final _break = RegExp(r'<br\s*/?>', caseSensitive: false);
+  static final _tag = RegExp(r'<[^>]*>');
+  static final _image = RegExp(r'img\d*%?\s*\(([^)]*)\)', caseSensitive: false);
+  static final _video = RegExp(
+    r'(webm|youtube|video)\s*\(([^)]*)\)',
+    caseSensitive: false,
+  );
+  static final _link = RegExp(r'\[([^\]]*)\]\([^)]*\)');
+  static final _marks = RegExp(r'~~~|\*\*|__|~~');
+  static final _blankLines = RegExp(r'\n{3,}');
+
   /// [source] with its markup reduced to plain text.
   static String clean(String source) => source
-      .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
-      .replaceAll(RegExp(r'<[^>]*>'), '')
-      .replaceAll(
-        RegExp(r'img\d*%?\s*\(([^)]*)\)', caseSensitive: false),
-        '[image]',
-      )
-      .replaceAll(
-        RegExp(r'(webm|youtube|video)\s*\(([^)]*)\)', caseSensitive: false),
-        '[video]',
-      )
-      .replaceAllMapped(RegExp(r'\[([^\]]*)\]\([^)]*\)'), (m) => m[1]!)
-      .replaceAll(RegExp(r'~~~|\*\*|__|~~'), '')
+      .replaceAll(_break, '\n')
+      .replaceAll(_tag, '')
+      .replaceAll(_image, '[image]')
+      .replaceAll(_video, '[video]')
+      .replaceAllMapped(_link, (m) => m[1]!)
+      .replaceAll(_marks, '')
       .replaceAll('&amp;', '&')
       .replaceAll('&lt;', '<')
       .replaceAll('&gt;', '>')
       .replaceAll('&quot;', '"')
       .replaceAll('&#039;', "'")
-      .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+      .replaceAll(_blankLines, '\n\n')
       .trim();
+
+  /// The source's text, cleaned once, in order; [hidden] is a spoiler.
+  late List<({String text, bool hidden})> _parts = _parse();
+
+  /// [_parts] as shown; null once the source, the theme or [revealed] has changed.
+  TextSpan? _shown;
+
+  List<({String text, bool hidden})> _parse() {
+    final source = widget.source;
+    final parts = <({String text, bool hidden})>[];
+    var at = 0;
+    for (final m in _spoiler.allMatches(source)) {
+      parts
+        ..add((text: clean(source.substring(at, m.start)), hidden: false))
+        ..add((text: clean(m[1]!), hidden: true));
+      at = m.end;
+    }
+    return parts..add((text: clean(source.substring(at)), hidden: false));
+  }
+
+  TextSpan _spans() => TextSpan(
+    children: [
+      for (final (:text, :hidden) in _parts)
+        hidden
+            ? TextSpan(
+                text: revealed ? text : ' Spoiler · tap to show ',
+                style: TextStyle(
+                  backgroundColor: scheme.surfaceContainerHighest,
+                  color: revealed ? null : scheme.onSurfaceVariant,
+                  fontStyle: revealed ? null : FontStyle.italic,
+                ),
+              )
+            : TextSpan(text: text),
+    ],
+  );
+
+  @override
+  void didUpdateWidget(CommentText old) {
+    super.didUpdateWidget(old);
+    if (old.source == widget.source) return;
+    _parts = _parse();
+    _shown = null;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _shown = null; // the theme's colours are in it
+  }
 
   @override
   Widget build(BuildContext context) {
-    final style = Theme.of(context).textTheme.bodyMedium;
-    final source = widget.source;
-    final spoilers = _spoiler.hasMatch(source);
-    final spans = <InlineSpan>[];
-    var at = 0;
-    for (final m in _spoiler.allMatches(source)) {
-      spans.add(TextSpan(text: clean(source.substring(at, m.start))));
-      final hidden = clean(m[1]!);
-      spans.add(
-        TextSpan(
-          text: revealed ? hidden : ' Spoiler · tap to show ',
-          style: TextStyle(
-            backgroundColor: scheme.surfaceContainerHighest,
-            color: revealed ? null : scheme.onSurfaceVariant,
-            fontStyle: revealed ? null : FontStyle.italic,
-          ),
-        ),
-      );
-      at = m.end;
-    }
-    spans.add(TextSpan(text: clean(source.substring(at))));
-    final body = Text.rich(TextSpan(children: spans), style: style);
-    return !spoilers || revealed
+    final body = Text.rich(
+      _shown ??= _spans(),
+      style: Theme.of(context).textTheme.bodyMedium,
+    );
+    return revealed || !_parts.any((p) => p.hidden)
         ? body
         : InkWell(
             borderRadius: BorderRadius.circular(radiusSmall),
-            onTap: () => setState(() => revealed = true),
+            onTap: () => setState(() {
+              revealed = true;
+              _shown = null;
+            }),
             child: body,
           );
   }
@@ -555,6 +836,7 @@ class _DiscussionListState extends State<DiscussionList> {
           child: EmptyState(
             icon: Icons.forum_outlined,
             title: 'No discussions on AniList yet',
+            message: "Start an episode's from its own discussion button.",
             compact: true,
           ),
         );

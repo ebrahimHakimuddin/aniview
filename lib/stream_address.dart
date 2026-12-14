@@ -12,8 +12,10 @@ import 'subtitles.dart';
 String _extOf(String url) {
   final last = Uri.parse(url).pathSegments.lastOrNull ?? '';
   final ext = last.contains('.') ? last.split('.').last.toLowerCase() : '';
-  return RegExp(r'^[a-z0-9]{1,5}$').hasMatch(ext) ? ext : 'bin';
+  return _plainExt.hasMatch(ext) ? ext : 'bin';
 }
+
+final _plainExt = RegExp(r'^[a-z0-9]{1,5}$');
 
 /// Where a download's files live: a folder in app storage, or a folder in an Android document tree picked in the
 /// system file picker. Owns the address format a [VideoStream] and its subtitles carry: a plain path, or
@@ -91,7 +93,7 @@ abstract interface class Relay {
 
   Future<String> documentFile(String tree, String id, String file);
 
-  /// A whole video (an MP4) in a picked folder, opened by players straight from the system.
+  /// A whole video (an MP4 or MKV) in a picked folder, opened by players straight from the system.
   Future<String> documentVideo(String tree, String id, String file);
 
   /// The format of the subtitle at [url], whose address doesn't say (see [subtitleExts]).
@@ -127,7 +129,13 @@ class _HlsRelay implements Relay {
   @override
   Future<String> subtitleFormat(String url, Map<String, String> headers) async {
     try {
-      return sniffSubtitle(await fetchBytes(url, headers: headers));
+      // Only its start says what it is, and the player fetches the file itself: the rest isn't waited for.
+      final head = <int>[];
+      await for (final chunk in await streamBytes(url, headers: headers)) {
+        head.addAll(chunk);
+        if (head.length >= sniffedBytes) break;
+      }
+      return sniffSubtitle(head);
     } catch (_) {
       return 'vtt'; // the player says so if it can't load it either
     }
@@ -161,37 +169,44 @@ class StreamAddress {
   Future<PlayableAddress> _address(
     VideoStream stream, {
     required bool external,
-  }) async => PlayableAddress(
-    stream.isHls || stream.isLocal
+  }) async {
+    final url = stream.isHls || stream.isLocal
         ? await _route(
             stream,
             stream.url,
             external,
             ext: stream.isHls ? 'm3u8' : null,
           )
-        : stream.url,
-    headers: stream.isHls || stream.isLocal ? null : stream.headers,
-    hls: stream.isHls,
-    // Loaded with the video, so switching to one later needs no reload.
-    subtitles: await Future.wait([
+        : stream.url;
+    // Loaded with the video, so switching to one later needs no reload. All at once: finding a format out takes a
+    // request each.
+    final files = await Future.wait([
       for (final s in stream.subtitles)
-        _route(
-          stream,
-          s.url,
-          external,
-          ext:
+        () async {
+          final ext =
               subtitleExtOf(s.url) ??
               // An extension's subtitle often comes from an address with no extension; players need the format.
               (s.url.startsWith('http')
                   ? await relay.subtitleFormat(s.url, stream.headers)
-                  : null),
-        ).then((url) => (url: url, label: s.label)),
-    ]),
-    audios: [
+                  : null);
+          return (
+            url: await _route(stream, s.url, external, ext: ext),
+            label: s.label,
+          );
+        }(),
       for (final a in stream.audios)
-        (url: await _route(stream, a.url, external), label: a.label),
-    ],
-  );
+        () async {
+          return (url: await _route(stream, a.url, external), label: a.label);
+        }(),
+    ]);
+    return PlayableAddress(
+      url,
+      headers: stream.isHls || stream.isLocal ? null : stream.headers,
+      hls: stream.isHls,
+      subtitles: files.sublist(0, stream.subtitles.length),
+      audios: files.sublist(stream.subtitles.length),
+    );
+  }
 
   Future<String> _route(
     VideoStream stream,
@@ -200,7 +215,8 @@ class StreamAddress {
     String? ext,
   }) => switch (DownloadLocation.parse(url)) {
     (DocumentFolder(:final tree, :final id), final file)
-        when file.endsWith('.mp4') =>
+        // A whole file (an MP4, or a torrent's Matroska): through the relay it'd be read into memory in one piece.
+        when file.endsWith('.mp4') || file.endsWith('.mkv') =>
       relay.documentVideo(tree, id, file),
     (DocumentFolder(:final tree, :final id), final file) => relay.documentFile(
       tree,

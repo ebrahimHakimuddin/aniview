@@ -160,13 +160,15 @@ class DesktopScroll extends MaterialScrollBehavior {
   Set<PointerDeviceKind> get dragDevices => PointerDeviceKind.values.toSet();
 }
 
+const _minimumSize = Size(700, 560);
+
 Future<void> setupWindow() async {
   await windowManager.ensureInitialized();
   final saved = Settings.windowBounds;
   await windowManager.waitUntilReadyToShow(
     WindowOptions(
       size: saved?.size ?? const Size(1100, 750),
-      minimumSize: const Size(700, 560),
+      minimumSize: _minimumSize,
       title: 'AniView',
     ),
     () async {
@@ -182,6 +184,99 @@ Future<void> setupWindow() async {
   windowManager.addListener(_WindowMemory());
 }
 
+/// Whether the window is Windows' to manage; replaced in tests.
+@visibleForTesting
+bool onWindows = Platform.isWindows;
+
+/// Whether leaving fullscreen maximizes the window again.
+bool _maximizeAfter = false;
+
+/// Covers the whole screen with the window, or puts it back.
+///
+/// On Windows a maximized window is restored first and maximized again after: window_manager leaves such a window's
+/// title bar and borders on when it goes fullscreen, and its place wrong when it comes back. AniView opens maximized.
+Future<void> setFullscreen(bool full) => _inTurn(() => _fullscreen(full));
+
+Future<void> _fullscreen(bool full) async {
+  if (await windowManager.isFullScreen() == full) return;
+  if (full && onWindows && await windowManager.isMaximized()) {
+    _maximizeAfter = true;
+    await _unmaximize();
+  }
+  await windowManager.setFullScreen(full);
+  if (!full && _maximizeAfter) {
+    _maximizeAfter = false;
+    await windowManager.maximize();
+    await _untilMaximized(true);
+  }
+}
+
+Future<void> _unmaximize() async {
+  await windowManager.unmaximize();
+  await _untilMaximized(false);
+}
+
+/// It takes the system a moment, and a size set before then is lost.
+Future<void> _untilMaximized(bool maximized) async {
+  for (
+    var i = 0;
+    i < 20 && await windowManager.isMaximized() != maximized;
+    i++
+  ) {
+    await Future<void>.delayed(const Duration(milliseconds: 25));
+  }
+}
+
+/// The window as it was before [shrinkWindow]; null while it isn't shrunk.
+({Rect bounds, bool maximized, bool onTop})? _before;
+
+/// Fullscreen, shrinking and restoring take their turns: out again before it's in would find nothing to put back, and
+/// leave the window small.
+Future<void> _turn = Future.value();
+
+Future<void> _inTurn(Future<void> Function() work) {
+  final result = _turn.then((_) => work());
+  _turn = result.catchError((_) {});
+  return result;
+}
+
+/// Makes the window a small one in the bottom right corner, [ratio] wide to high, without a title bar and above the
+/// other windows, for the player's picture-in-picture.
+Future<void> shrinkWindow(double ratio) => _inTurn(() => _shrink(ratio));
+
+Future<void> _shrink(double ratio) async {
+  if (_before != null) return;
+  await _fullscreen(false);
+  final maximized = await windowManager.isMaximized();
+  final onTop = await windowManager.isAlwaysOnTop();
+  if (maximized) await _unmaximize();
+  _before = (
+    bounds: await windowManager.getBounds(),
+    maximized: maximized,
+    onTop: onTop,
+  );
+  const width = 480.0;
+  await windowManager.setMinimumSize(const Size(240, 100));
+  await windowManager.setTitleBarStyle(TitleBarStyle.hidden);
+  await windowManager.setAlwaysOnTop(true);
+  await windowManager.setSize(Size(width, width / ratio));
+  await windowManager.setAlignment(Alignment.bottomRight);
+}
+
+/// Puts the window back as it was before [shrinkWindow].
+Future<void> restoreWindow() => _inTurn(_restore);
+
+Future<void> _restore() async {
+  final before = _before;
+  if (before == null) return;
+  await windowManager.setAlwaysOnTop(before.onTop);
+  await windowManager.setTitleBarStyle(TitleBarStyle.normal);
+  await windowManager.setMinimumSize(_minimumSize);
+  await windowManager.setBounds(before.bounds);
+  if (before.maximized) await windowManager.maximize();
+  _before = null;
+}
+
 /// Keeps the window's size and place for next launch, once it has stopped moving.
 class _WindowMemory with WindowListener {
   Timer? _save;
@@ -189,7 +284,8 @@ class _WindowMemory with WindowListener {
   void _later() {
     _save?.cancel();
     _save = Timer(const Duration(milliseconds: 500), () async {
-      if (await windowManager.isFullScreen() ||
+      if (_before != null || // shrunk for picture-in-picture
+          await windowManager.isFullScreen() ||
           await windowManager.isMaximized()) {
         return;
       }

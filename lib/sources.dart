@@ -386,6 +386,33 @@ Map decodeMegaplaySource(String enc) {
   );
 }
 
+/// [run] on each of [items], at most [atOnce] at a time; the answers in their order. The first failure is thrown,
+/// and no more are started after it.
+Future<List<R>> _pooled<T, R>(
+  List<T> items,
+  Future<R> Function(T item) run, {
+  int atOnce = 4,
+}) async {
+  final answers = List<R?>.filled(items.length, null);
+  var next = 0;
+  Future<void> worker() async {
+    while (next < items.length) {
+      final i = next++;
+      try {
+        answers[i] = await run(items[i]);
+      } catch (_) {
+        next = items.length;
+        rethrow;
+      }
+    }
+  }
+
+  await Future.wait([
+    for (var i = 0; i < min(atOnce, items.length); i++) worker(),
+  ]);
+  return answers.cast<R>();
+}
+
 /// KickAssAnime's catalogue and current VidStreaming (Astro) player.
 class KickAssAnime extends Source {
   KickAssAnime(super.name, super.base, {this.net = const HttpNet()});
@@ -439,12 +466,14 @@ class KickAssAnime extends Source {
       ),
     ) as Map;
     final first = await page(1);
-    final rows = <dynamic>[...?first['result']];
-    for (final p in first['pages'] as List? ?? []) {
-      if (p['number'] != 1) {
-        rows.addAll((await page(p['number']))['result'] as List);
-      }
-    }
+    final others = await _pooled([
+      for (final p in first['pages'] as List? ?? [])
+        if (p['number'] != 1) p['number'] as int,
+    ], (number) async => (await page(number))['result'] as List);
+    final rows = <dynamic>[
+      ...?first['result'],
+      for (final result in others) ...result,
+    ];
     return [
       for (final row in rows)
         Episode(
@@ -485,63 +514,78 @@ class KickAssAnime extends Source {
       ),
     );
     if (detail['language'] != language) return [];
-    final streams = <VideoStream>[];
-    (Object, StackTrace)? failure;
-    for (final server in detail['servers'] as List? ?? []) {
-      try {
-        final embed = Uri.parse(base).resolve(server['src'] as String);
-        final html = await net.text('$embed', headers: _headers);
-        for (final island in RegExp(
-          r'<astro-island\b[^>]*>',
-        ).allMatches(html)) {
-          final props = RegExp(r'props="([^"]*)"').firstMatch(island[0]!);
-          if (props == null) continue;
-          final data = _astroObject(jsonDecode(_decodeHtml(props[1]!)) as Map);
-          if (data['manifest'] case final String manifest) {
-            final url = embed.resolve(manifest);
-            if (url.scheme != 'https' && url.scheme != 'http') continue;
-            streams.add(
-              VideoStream(
-                server['name'] as String? ?? 'VidStreaming',
-                '$url',
-                {
-                  'Referer': '${embed.origin}/',
-                  'Origin': embed.origin,
-                  'User-Agent': userAgent,
-                },
-                subtitles: [
-                  for (final sub in data['subtitles'] as List? ?? [])
-                    if (sub is Map && sub['src'] is String)
-                      Subtitle(
-                        sub['name'] as String? ??
-                            sub['language'] as String? ??
-                            'Subtitle',
-                        '${embed.resolve(sub['src'])}',
-                      ),
-                ],
-                hls: true,
-                audioLanguage: dub ? 'eng' : 'jpn',
-              ),
-            );
-          }
-        }
-      } on CloudflareChallenge {
-        rethrow;
-      } on HttpException {
-        // A server that's gone. Another can still work, and with none left a dub still falls back to sub.
-      } on FormatException {
-        // Older/unsupported player pages are not playable sources.
-      } catch (e, stack) {
-        // No connection, or a page of an unexpected shape. Another server can still work.
-        failure = (e, stack);
-      }
-    }
+    // Every server at once, kept in the site's order.
+    final servers = await Future.wait([
+      for (final server in detail['servers'] as List? ?? [])
+        _server(server, dub: dub),
+    ]);
+    final streams = [for (final s in servers) ...s.streams];
     // Nothing played because servers couldn't be reached: say why rather than "no servers".
-    if (failure case (final e, final stack)? when streams.isEmpty) {
+    if (servers.map((s) => s.failure).nonNulls.lastOrNull
+        case (final e, final stack)? when streams.isEmpty) {
       Error.throwWithStackTrace(e, stack);
     }
     return streams;
   }
+
+  /// What [server] of an episode plays, and why it couldn't be read, if it couldn't. Only a [CloudflareChallenge]
+  /// is thrown.
+  Future<({List<VideoStream> streams, (Object, StackTrace)? failure})> _server(
+    dynamic server, {
+    required bool dub,
+  }) async {
+    final streams = <VideoStream>[];
+    (Object, StackTrace)? failure;
+    try {
+      final embed = Uri.parse(base).resolve(server['src'] as String);
+      final html = await net.text('$embed', headers: _headers);
+      for (final island in _island.allMatches(html)) {
+        final props = _props.firstMatch(island[0]!);
+        if (props == null) continue;
+        final data = _astroObject(jsonDecode(_decodeHtml(props[1]!)) as Map);
+        if (data['manifest'] case final String manifest) {
+          final url = embed.resolve(manifest);
+          if (url.scheme != 'https' && url.scheme != 'http') continue;
+          streams.add(
+            VideoStream(
+              server['name'] as String? ?? 'VidStreaming',
+              '$url',
+              {
+                'Referer': '${embed.origin}/',
+                'Origin': embed.origin,
+                'User-Agent': userAgent,
+              },
+              subtitles: [
+                for (final sub in data['subtitles'] as List? ?? [])
+                  if (sub is Map && sub['src'] is String)
+                    Subtitle(
+                      sub['name'] as String? ??
+                          sub['language'] as String? ??
+                          'Subtitle',
+                      '${embed.resolve(sub['src'])}',
+                    ),
+              ],
+              hls: true,
+              audioLanguage: dub ? 'eng' : 'jpn',
+            ),
+          );
+        }
+      }
+    } on CloudflareChallenge {
+      rethrow;
+    } on HttpException {
+      // A server that's gone. Another can still work, and with none left a dub still falls back to sub.
+    } on FormatException {
+      // Older/unsupported player pages are not playable sources.
+    } catch (e, stack) {
+      // No connection, or a page of an unexpected shape. Another server can still work.
+      failure = (e, stack);
+    }
+    return (streams: streams, failure: failure);
+  }
+
+  static final _island = RegExp(r'<astro-island\b[^>]*>'),
+      _props = RegExp(r'props="([^"]*)"');
 
   static Map<String, dynamic> _astroObject(Map value) => {
     for (final entry in value.entries)
@@ -986,11 +1030,23 @@ class AnimePahe extends Source {
 
   /// kwik's playlist for each of its players, found in the last half hour: kwik turns away more than a few player
   /// pages a minute (HTTP 429), and a download asks again for the servers of an episode just listed.
-  static final _playlists = <Uri, (String, DateTime)>{};
+  static final _playlists = <Uri, (String, DateTime)>{}; // oldest first
+  static const _playlistFor = Duration(minutes: 30), _mostPlaylists = 256;
+
+  static void _remember(Uri kwik, String m3u8) {
+    final now = DateTime.now();
+    _playlists
+      ..remove(kwik)
+      ..removeWhere((_, found) => now.difference(found.$2) >= _playlistFor);
+    if (_playlists.length >= _mostPlaylists) {
+      _playlists.remove(_playlists.keys.first);
+    }
+    _playlists[kwik] = (m3u8, now);
+  }
 
   Future<String?> _playlistOf(Uri kwik) async {
     if (_playlists[kwik] case (final m3u8, final at)
-        when DateTime.now().difference(at) < const Duration(minutes: 30)) {
+        when DateTime.now().difference(at) < _playlistFor) {
       return m3u8;
     }
     for (var attempt = 0; ; attempt++) {
@@ -998,7 +1054,7 @@ class AnimePahe extends Source {
         final html = await net.text('$kwik', headers: {'Referer': '$base/'});
         final m3u8 = RegExp(r'''https?://[^'"\\\s]+\.m3u8[^'"\\\s]*''')
             .firstMatch(unpack(html))?[0];
-        if (m3u8 != null) _playlists[kwik] = (m3u8, DateTime.now());
+        if (m3u8 != null) _remember(kwik, m3u8);
         return m3u8;
       } on HttpException catch (e) {
         if (e.message != 'HTTP 429' || attempt == 2) rethrow;
@@ -1052,12 +1108,24 @@ class AnimePahe extends Source {
 
   @override
   Future<List<Episode>> episodesOf(String id) async {
-    final raw = <Map>[];
-    for (var page = 1, last = 1; page <= last; page++) {
-      final json = await _api('m=release&id=$id&sort=episode_asc&page=$page');
-      last = json['last_page'] ?? 1;
-      raw.addAll((json['data'] as List? ?? const []).cast<Map>());
+    Future<dynamic> release(int page) =>
+        _api('m=release&id=$id&sort=episode_asc&page=$page');
+    // The first alone: it says how many there are, and passes the site's check for the rest.
+    final pages = [await release(1)];
+    pages.addAll(
+      await _pooled([
+        for (var page = 2; page <= (pages.first['last_page'] ?? 1); page++)
+          page,
+      ], release),
+    );
+    // One more came up meanwhile.
+    while (pages.length < (pages.last['last_page'] ?? 1)) {
+      pages.add(await release(pages.length + 1));
     }
+    final raw = [
+      for (final json in pages)
+        ...(json['data'] as List? ?? const []).cast<Map>(),
+    ];
     if (raw.isEmpty) return [];
     // animepahe keeps counting across seasons (S2 starts at 13); renumber from 1.
     final offset = ((raw.first['episode'] as num) - 1).clamp(

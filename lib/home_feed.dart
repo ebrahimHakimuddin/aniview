@@ -317,6 +317,56 @@ bool airingNow(Map media, (String, int) season) =>
   );
 }
 
+/// The watching-list shows airing now with episodes out that the user hasn't seen, each with how many. AniList's
+/// entries say what airs next; MyAnimeList's don't, so [released] (the newest episode out of each, see
+/// [HomeFeed.released]) says it for those.
+List<({Map media, int episodes})> behindOn(
+  List current,
+  List<Map> released, {
+  required (String, int) season,
+}) {
+  // Only made when an entry doesn't say what airs next.
+  late final newest = _Released(released);
+  return [
+    for (final m in current.cast<Map>())
+      if (airingNow(m, season))
+        if ((Show(m).newestOut ?? newest.of(m)?['episode'] as int? ?? 0) -
+                Show(m).progress
+            case final left when left > 0)
+          (media: m, episodes: left),
+  ];
+}
+
+/// Released episodes to look shows up in, by either id (see [Show.sameAs]).
+class _Released {
+  _Released(this.slots) {
+    for (final (i, slot) in slots.indexed) {
+      final media = slot['media'] as Map;
+      if (media['id'] case final id?) _byId.putIfAbsent(id, () => i);
+      if (media['idMal'] case final id?) _byMal.putIfAbsent(id, () => i);
+    }
+  }
+
+  final List<Map> slots;
+  final _byId = <Object, int>{}, _byMal = <Object, int>{};
+
+  /// The first one of [media]'s.
+  Map? of(Map media) => switch ((_byId[media['id']], _byMal[media['idMal']])) {
+    (final a?, final b?) => slots[a < b ? a : b],
+    (final i?, null) || (null, final i?) => slots[i],
+    _ => null,
+  };
+}
+
+/// Whether [released] is needed to tell what's behind on [current] (see [behindOn]).
+bool needsReleased(List current, (String, int) season) => current.any(
+  (m) => airingNow(m as Map, season) && Show(m).newestOut == null,
+);
+
+/// What a show's card says in the "behind" row.
+String behindLabel(({Map media, int episodes}) show) =>
+    'EP ${Show(show.media).progress + 1} · ${show.episodes} behind';
+
 /// The first home row that's shown, which takes focus on TV (the carousel isn't a row there).
 HomeSection? firstRow(List<(HomeSection, bool)> sections) =>
     sections.where((s) => s.$2 && s.$1 != HomeSection.featured).firstOrNull?.$1;
