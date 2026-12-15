@@ -132,8 +132,9 @@ class PlaybackSession {
     start(i);
     final generation = _openGeneration;
     final target = episode;
-    final from = at ?? await WatchHistory.resumePoint(media, target.number);
-    if (generation != _openGeneration) return null;
+    final resumeFuture = at != null
+        ? Future<Duration?>.value(at)
+        : WatchHistory.resumePoint(media, target.number);
     final download = downloaded(target);
     List<VideoStream> found;
     var loadedDub = dub;
@@ -152,6 +153,7 @@ class PlaybackSession {
         "Episode ${epNumber(target.number)} isn't downloaded and $site can't be reached",
       );
     }
+    final from = await resumeFuture;
     if (generation != _openGeneration) return null;
     if (found.isEmpty) {
       throw Exception(

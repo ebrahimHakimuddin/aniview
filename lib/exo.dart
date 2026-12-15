@@ -309,7 +309,19 @@ class _MediaKitBackend extends PlayerBackend {
           ? _AndroidMpv.video
           : const VideoControllerConfiguration(),
     );
-    if (Platform.isAndroid) await (_android = _AndroidMpv(mpv, video)).start();
+    if (Platform.isAndroid) {
+      await (_android = _AndroidMpv(mpv, video)).start();
+    } else if (mpv.platform case final mk.NativePlayer native) {
+      // Begin playback as soon as the first frames decode, and keep a deep readahead buffer.
+      for (final MapEntry(:key, :value) in const {
+        'cache': 'yes',
+        'cache-pause-initial': 'no',
+        'cache-secs': '120',
+        'demuxer-readahead-secs': '120',
+      }.entries) {
+        await native.setProperty(key, value);
+      }
+    }
     final s = mpv.stream;
     // Each event key is read on its own, so the position event carries what it needs.
     void position(Duration _) => on({
@@ -480,6 +492,7 @@ class _AndroidMpv {
   /// Up to two minutes ahead, as Media3 buffers (ExoPlayers.kt), bounded for a phone's memory.
   static const buffer = {
     'cache': 'yes',
+    'cache-pause-initial': 'no',
     'cache-secs': '120',
     'demuxer-readahead-secs': '120',
     'demuxer-max-bytes': '${100 << 20}',

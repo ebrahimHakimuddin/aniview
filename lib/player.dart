@@ -155,9 +155,28 @@ class _PlayerScreenState extends State<PlayerScreen> {
         : null,
   )..skipped = _filler;
 
+  /// Prefetched streams for the upcoming episode so auto-next / Next starts without waiting on the site or trackers.
+  (num number, bool dub, Future<List<VideoStream>> streams)? _prefetched;
+
   Future<List<VideoStream>> _fetchEpisode(
     Episode episode, {
     required bool dub,
+  }) async {
+    if (_prefetched case (final n, final d, final streams)
+        when n == episode.number && d == dub) {
+      _prefetched = null;
+      try {
+        final found = await streams;
+        if (found.isNotEmpty) return found;
+      } catch (_) {}
+    }
+    return _fetchEpisodeUncached(episode, dub: dub, interactive: true);
+  }
+
+  Future<List<VideoStream>> _fetchEpisodeUncached(
+    Episode episode, {
+    required bool dub,
+    required bool interactive,
   }) async {
     final source = _source ?? await Sites.named(_sourceName);
     if (source == null) {
@@ -167,7 +186,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final listing = SiteListing(
       source,
       widget.media,
-      onChallenge: uiChallenge(context),
+      onChallenge: interactive ? uiChallenge(context) : null,
     );
     var target = episode;
     if (_source == null) {
@@ -179,6 +198,33 @@ class _PlayerScreenState extends State<PlayerScreen> {
           ));
     }
     return listing.streams(target, dub: dub);
+  }
+
+  void _maybePrefetchNext(Duration position, Duration duration) {
+    if (!session.hasNext ||
+        duration <= Duration.zero ||
+        (_source == null && _siteName == null)) {
+      return;
+    }
+    if (duration - position > const Duration(seconds: 90)) return;
+    final next = _episodes[session.nextIndex];
+    if (Downloads.instance.toPlay(widget.media, next.number, dub: widget.dub) !=
+        null) {
+      return;
+    }
+    if (_prefetched case (final n, final d, _)
+        when n == next.number && d == widget.dub) {
+      return;
+    }
+    late final Future<List<VideoStream>> future;
+    future = _fetchEpisodeUncached(next, dub: widget.dub, interactive: false)
+      ..then(
+        (_) {},
+        onError: (_) {
+          if (identical(_prefetched?.$3, future)) _prefetched = null;
+        },
+      );
+    _prefetched = (next.number, widget.dub, future);
   }
 
   int? _skipsRequested;
@@ -773,6 +819,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (at < 0) throw Exception('${picked.name} has no Episode $number');
       if (!mounted) return;
       _source = picked;
+      _prefetched = null;
       _streamed = number; // a download of it didn't do
       _siteName = picked.name;
       _episodes = episodes;
@@ -1076,6 +1123,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _onPosition(Duration position) {
     session.progressed(position);
     _checkWatched(position, player.state.duration);
+    _maybePrefetchNext(position, player.state.duration);
     // Off for a guest, whose host's skip arrives as a seek; the host's goes out to the room like a press.
     if ((_guest ? null : session.autoSkip(position)) case final skip?) {
       player.seek(skip.end);

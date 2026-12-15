@@ -104,8 +104,8 @@ class ExoPlayers(private val context: Context, engine: FlutterEngine) {
             .setRenderersFactory(DelayedTextRenderers(context) { textDelayUs }.setEnableDecoderFallback(true))
             .setLoadControl(
                 DefaultLoadControl.Builder()
-                    // Up to two minutes ahead, as far as memory allows: fewer stalls on slow hosts.
-                    .setBufferDurationsMs(30_000, 120_000, 2_500, 5_000)
+                    // Start playback quickly (1 s initial buffer) while still buffering up to two minutes ahead.
+                    .setBufferDurationsMs(30_000, 120_000, 1_000, 2_000)
                     .setPrioritizeTimeOverSizeThresholds(true)
                     .build(),
             )

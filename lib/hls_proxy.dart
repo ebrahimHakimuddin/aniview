@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -55,6 +56,27 @@ class HlsProxy {
   /// follows at once. Short, as its addresses can expire.
   static const _masterFor = Duration(seconds: 15);
 
+  /// Master playlists already fetched while resolving a stream (e.g. megaplay's 403 check, AnimeStream's key lookup),
+  /// reused once so the player doesn't fetch the same playlist a second time.
+  static final _primedMasters = <String, (Uint8List body, DateTime at)>{};
+
+  static void primeMaster(String upstream, Uint8List body) {
+    final now = DateTime.now();
+    _primedMasters
+      ..remove(upstream)
+      ..removeWhere((_, v) => now.difference(v.$2) >= _masterFor);
+    if (_primedMasters.length >= 16) {
+      _primedMasters.remove(_primedMasters.keys.first);
+    }
+    _primedMasters[upstream] = (body, now);
+  }
+
+  static Uint8List? _takePrimedMaster(String upstream) {
+    final entry = _primedMasters.remove(upstream);
+    if (entry == null) return null;
+    return DateTime.now().difference(entry.$2) < _masterFor ? entry.$1 : null;
+  }
+
   // Read available heights before the desktop relay narrows the master playlist.
   static Future<List<int>> configureQuality(String url, int maxHeight) async {
     final uri = Uri.parse(url);
@@ -78,9 +100,54 @@ class HlsProxy {
     // Asked again with another cap (the height picked isn't in this stream), it's still at hand.
     final body =
         route.master(upstream) ??
+        _takePrimedMaster(upstream) ??
         await fetchBytes(upstream, headers: route.headers);
     route.keepMaster(upstream, body);
-    return playlistHeights(utf8.decode(body));
+    final text = utf8.decode(body, allowMalformed: true);
+    // Start fetching the selected variant playlist now so mpv's request for it hits memory.
+    try {
+      final narrowed = oneVariant(
+        selectPlaylistAudio(text, route.audioLanguage),
+        maxHeight: maxHeight,
+      );
+      _prefetchMasterChildren(route, Uri.parse(upstream), narrowed);
+    } catch (_) {}
+    return playlistHeights(text);
+  }
+
+  static void _prefetchMasterChildren(
+    _Route route,
+    Uri base,
+    String narrowed,
+  ) {
+    if (!narrowed.contains('#EXT-X-STREAM-INF')) return;
+    final lines = narrowed.split('\n').map((l) => l.trim()).toList();
+    for (var i = 0; i < lines.length - 1; i++) {
+      if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
+        final next = lines[i + 1];
+        if (next.isNotEmpty && !next.startsWith('#')) {
+          route.prefetchPlaylist(base.resolve(next).toString());
+        }
+        break;
+      }
+    }
+  }
+
+  static void _prefetchFirstSegment(
+    _Route route,
+    Uri base,
+    String mediaPlaylist,
+  ) {
+    if (mediaPlaylist.contains('#EXT-X-STREAM-INF') ||
+        mediaPlaylist.contains('#EXT-X-MEDIA:')) {
+      return;
+    }
+    for (final raw in mediaPlaylist.split('\n')) {
+      final line = raw.trim();
+      if (line.isEmpty || line.startsWith('#')) continue;
+      route.prefetchSegment(base.resolve(line).toString());
+      return;
+    }
   }
 
   /// Serves [file] from download folder [dir] to other apps (an external player), which can't read app storage.
@@ -226,23 +293,30 @@ class HlsProxy {
       if (file.endsWith('.m3u8')) {
         final body =
             route.takeMaster('$upstream') ??
+            _takePrimedMaster('$upstream') ??
+            await route.takePrefetchedPlaylist('$upstream') ??
             await fetchBytes('$upstream', headers: headers);
         response.headers.contentType = ContentType(
           'application',
           'vnd.apple.mpegurl',
         );
+        final selected = switch (selectPlaylistAudio(
+          utf8.decode(body, allowMalformed: true),
+          route.audioLanguage,
+        )) {
+          final text when usesMediaKit || route.maxHeight != null =>
+            oneVariant(text, maxHeight: route.maxHeight ?? 0),
+          final text => text,
+        };
+        if (!file.endsWith('.vtt.m3u8')) {
+          if (usesMediaKit || route.maxHeight != null) {
+            _prefetchMasterChildren(route, upstream, selected);
+          }
+          _prefetchFirstSegment(route, upstream, selected);
+        }
         response.write(
           rewritePlaylist(
-            // Limit mpv's probing to the selected variant, retaining its audio: every stream on iOS and desktop,
-            // and on Android those an upscaling player (mpv) set a cap for in configureQuality.
-            switch (selectPlaylistAudio(
-              utf8.decode(body, allowMalformed: true),
-              route.audioLanguage,
-            )) {
-              final text when usesMediaKit || route.maxHeight != null =>
-                oneVariant(text, maxHeight: route.maxHeight ?? 0),
-              final text => text,
-            },
+            selected,
             upstream,
             (url, ext) =>
                 _local(request.requestedUri.port, int.parse(id), url, ext),
@@ -262,7 +336,9 @@ class HlsProxy {
         response.write(normalizeWebVtt(utf8.decode(body)));
       } else {
         // Passed on as it arrives: players give up on a large segment that takes seconds to start.
-        final body = await streamBytes('$upstream', headers: headers);
+        final body =
+            route.takePrefetchedSegment('$upstream') ??
+            await streamBytes('$upstream', headers: headers);
         await response.addStream(
           file.endsWith('.ts') ? stripStart(body) : body,
         );
@@ -308,6 +384,112 @@ class _Route {
     final body = master(upstream);
     if (body != null) _master = null;
     return body;
+  }
+
+  /// Speculatively prefetched variant playlist, consumed once.
+  (String url, Future<Uint8List?> body, DateTime at)? _prefetchedPlaylist;
+
+  void prefetchPlaylist(String url) {
+    if (_prefetchedPlaylist case (final existing, _, final at)
+        when existing == url &&
+            DateTime.now().difference(at) < HlsProxy._masterFor) {
+      return;
+    }
+    final future = fetchBytes(
+      url,
+      headers: headers,
+    ).then<Uint8List?>((b) => b, onError: (_) => null);
+    _prefetchedPlaylist = (url, future, DateTime.now());
+  }
+
+  Future<Uint8List?> takePrefetchedPlaylist(String url) async {
+    final entry = _prefetchedPlaylist;
+    if (entry == null || entry.$1 != url) return null;
+    _prefetchedPlaylist = null;
+    if (DateTime.now().difference(entry.$3) >= HlsProxy._masterFor) return null;
+    return entry.$2;
+  }
+
+  /// Speculatively prefetched first segment, cancelled if another segment is requested or it goes unused.
+  _PrefetchedSegment? _prefetchedSegment;
+
+  void prefetchSegment(String url) {
+    if (_prefetchedSegment?.url == url) return;
+    _prefetchedSegment?.cancel();
+    _prefetchedSegment = _PrefetchedSegment(url, headers);
+  }
+
+  Stream<List<int>>? takePrefetchedSegment(String url) {
+    final seg = _prefetchedSegment;
+    if (seg == null) return null;
+    _prefetchedSegment = null;
+    if (seg.url == url) return seg.take();
+    // Player requested a different segment (e.g. resuming mid-episode): drop the unused first segment immediately.
+    seg.cancel();
+    return null;
+  }
+}
+
+class _PrefetchedSegment {
+  _PrefetchedSegment(this.url, Map<String, String> headers) {
+    _controller = StreamController<List<int>>(
+      onCancel: () {
+        _sub?.cancel();
+        _expiry?.cancel();
+      },
+    );
+    _expiry = Timer(const Duration(seconds: 10), cancel);
+    streamBytes(url, headers: headers).then(
+      (stream) {
+        if (_cancelled) {
+          stream.listen(null).cancel().ignore();
+          return;
+        }
+        _sub = stream.listen(
+          _controller.add,
+          onError: (Object e, StackTrace s) {
+            if (!_controller.isClosed) _controller.addError(e, s);
+          },
+          onDone: () {
+            if (!_controller.isClosed) _controller.close();
+          },
+        );
+      },
+      onError: (Object e, StackTrace s) {
+        if (_cancelled) return;
+        if (_taken && !_controller.isClosed) {
+          _controller
+            ..addError(e, s)
+            ..close();
+        } else {
+          _cancelled = true;
+          _expiry?.cancel();
+          if (!_controller.isClosed) _controller.close();
+        }
+      },
+    );
+  }
+
+  final String url;
+  late final StreamController<List<int>> _controller;
+  StreamSubscription<List<int>>? _sub;
+  Timer? _expiry;
+  bool _taken = false;
+  bool _cancelled = false;
+
+  Stream<List<int>>? take() {
+    if (_cancelled) return null;
+    _taken = true;
+    _expiry?.cancel();
+    return _controller.stream;
+  }
+
+  void cancel() {
+    if (_taken || _cancelled) return;
+    _cancelled = true;
+    _expiry?.cancel();
+    _sub?.cancel();
+    if (!_controller.isClosed) _controller.close();
   }
 }
 
@@ -448,6 +630,8 @@ String rewritePlaylist(
 }
 
 /// [body] with [stripToTs] applied to the start, the only part it looks at.
+/// Normal MPEG-TS (starting with 0x47) passes through with zero buffering; fake image prefixes flush as soon as
+/// the TS sync pattern appears instead of waiting for the full 64 KB lookahead.
 Stream<List<int>> stripStart(Stream<List<int>> body) async* {
   const looked = 65536 + 188 * 3;
   final head = BytesBuilder(copy: false);
@@ -457,13 +641,27 @@ Stream<List<int>> stripStart(Stream<List<int>> body) async* {
       yield chunk;
       continue;
     }
+    if (chunk.isEmpty) continue;
+    if (head.isEmpty && chunk[0] == 0x47) {
+      passing = true;
+      yield chunk;
+      continue;
+    }
     head.add(chunk);
     if (head.length >= looked) {
       passing = true;
       yield stripToTs(head.takeBytes());
+    } else if (head.length > 188 * 3) {
+      final bytes = head.toBytes();
+      final stripped = stripToTs(bytes);
+      if (!identical(stripped, bytes)) {
+        head.clear();
+        passing = true;
+        yield stripped;
+      }
     }
   }
-  if (!passing) yield stripToTs(head.takeBytes());
+  if (!passing && head.isNotEmpty) yield stripToTs(head.takeBytes());
 }
 
 /// Drops any bytes before the first run of MPEG-TS sync bytes (0x47 every 188 bytes).
