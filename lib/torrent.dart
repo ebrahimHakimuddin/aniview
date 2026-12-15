@@ -221,11 +221,42 @@ abstract class Debrid {
     DebridService.debridLink => DebridLink(key),
   };
 
-  /// The services the user saved a key for, in the order they're tried.
+  static final _instances = <DebridService, (String key, Debrid instance)>{};
+
+  /// The services the user saved a key for, in the order they're tried. Instances are reused while a key stays the
+  /// same so batch file lists and links stay warm across episodes.
   static List<Debrid> get saved => [
     for (final s in DebridService.values)
-      if (Settings.debridKey(s) case final key when key.isNotEmpty) of(s, key),
+      if (Settings.debridKey(s) case final key when key.isNotEmpty)
+        switch (_instances[s]) {
+          (final keptKey, final instance) when keptKey == key => instance,
+          _ => (_instances[s] = (key, of(s, key))).$2,
+        },
   ];
+}
+
+/// Bounded TTL cache for batch torrent metadata/links on a [Debrid] instance.
+class _TtlCache<K, V> {
+  _TtlCache(this.ttl, {this.maxEntries = 64});
+  final Duration ttl;
+  final int maxEntries;
+  final _entries = <K, (V value, DateTime at)>{};
+
+  V? get(K key) {
+    final entry = _entries.remove(key);
+    if (entry == null) return null;
+    if (DateTime.now().difference(entry.$2) >= ttl) return null;
+    _entries[key] = entry;
+    return entry.$1;
+  }
+
+  void set(K key, V value) {
+    _entries.remove(key);
+    if (_entries.length >= maxEntries) _entries.remove(_entries.keys.first);
+    _entries[key] = (value, DateTime.now());
+  }
+
+  void remove(K key) => _entries.remove(key);
 }
 
 /// How long to wait between asking a service again; replaced in tests.
@@ -286,6 +317,9 @@ class TorBox extends Debrid {
 
   static const _api = 'https://api.torbox.app/v1/api/torrents';
   Map<String, String> get _auth => {'Authorization': 'Bearer $key'};
+  final _batchFiles = _TtlCache<String, (Object id, List<({String name, Object id})> files)>(
+    const Duration(minutes: 30),
+  );
 
   Future<dynamic> _get(String path) async {
     final body = await _json(
@@ -309,6 +343,16 @@ class TorBox extends Debrid {
 
   @override
   Future<String> link(Release release, bool Function(String) wanted) async {
+    if (_batchFiles.get(release.hash) case (final id, final files)) {
+      final pick = pickFile([for (final f in files) f.name], wanted);
+      if (pick != null) {
+        try {
+          return '${await _get('requestdl?token=$key&torrent_id=$id&file_id=${files[pick].id}')}';
+        } catch (_) {
+          _batchFiles.remove(release.hash);
+        }
+      }
+    }
     final added = await _json(
       http.MultipartRequest('POST', Uri.parse('$_api/createtorrent'))
         ..headers.addAll(_auth)
@@ -319,14 +363,17 @@ class TorBox extends Debrid {
         }),
     );
     if (added['success'] != true) throw StateError('${added['detail']}');
-    final id = added['data']['torrent_id'];
-    final files =
+    final id = added['data']['torrent_id'] as Object;
+    final rawFiles =
         (await _get('mylist?id=$id&bypass_cache=true'))['files'] as List;
-    final pick = pickFile([
-      for (final f in files) '${f['short_name'] ?? f['name']}',
-    ], wanted);
+    final files = [
+      for (final f in rawFiles)
+        (name: '${f['short_name'] ?? f['name']}', id: f['id'] as Object),
+    ];
+    _batchFiles.set(release.hash, (id, files));
+    final pick = pickFile([for (final f in files) f.name], wanted);
     if (pick == null) throw StateError('No such episode in the torrent');
-    return '${await _get('requestdl?token=$key&torrent_id=$id&file_id=${files[pick]['id']}')}';
+    return '${await _get('requestdl?token=$key&torrent_id=$id&file_id=${files[pick].id}')}';
   }
 }
 
@@ -354,8 +401,9 @@ class RealDebrid extends Debrid {
     try {
       Future<Map> info() async => await _call('GET', 'torrents/info/$id');
       var torrent = await info();
-      for (var i = 0; torrent['status'] == 'magnet_conversion' && i < 10; i++) {
-        await Future.delayed(debridWait);
+      final pollWait = debridWait ~/ 4;
+      for (var i = 0; torrent['status'] == 'magnet_conversion' && i < 20; i++) {
+        await Future.delayed(pollWait);
         torrent = await info();
       }
       final files = torrent['files'] as List;
@@ -368,10 +416,10 @@ class RealDebrid extends Debrid {
         'files': '${files[pick]['id']}',
       });
       // Cached, it's downloaded at once; anything else would make the player wait for Real-Debrid to fetch it.
-      for (var i = 0; i < 3; i++) {
+      for (var i = 0; i < 6; i++) {
         torrent = await info();
         if (torrent['status'] == 'downloaded') break;
-        await Future.delayed(debridWait);
+        await Future.delayed(pollWait);
       }
       if (torrent['status'] != 'downloaded') throw StateError('Not cached');
       return (await _call('POST', 'unrestrict/link', {
@@ -387,6 +435,9 @@ class RealDebrid extends Debrid {
 class Premiumize extends Debrid {
   Premiumize(this.key);
   final String key;
+  final _batchLinks = _TtlCache<String, List<({String name, String? link})>>(
+    const Duration(minutes: 30),
+  );
 
   Future<Map> _post(String path, String body) async {
     final answer = await _json(
@@ -420,21 +471,29 @@ class Premiumize extends Debrid {
 
   @override
   Future<String> link(Release release, bool Function(String) wanted) async {
+    if (_batchLinks.get(release.hash) case final files?) {
+      return _linkIn(files, wanted);
+    }
     // Answers only for what's cached, and adds nothing to the account.
     final answer = await _post(
       'transfer/directdl',
       'src=${Uri.encodeQueryComponent(release.magnet)}',
     );
-    return _linkIn([
+    final files = [
       for (final f in answer['content'] as List? ?? const [])
-        (name: '${f['path']}', link: f['link']),
-    ], wanted);
+        (name: '${f['path']}', link: f['link'] as String?),
+    ];
+    if (files.isNotEmpty) _batchLinks.set(release.hash, files);
+    return _linkIn(files, wanted);
   }
 }
 
 class AllDebrid extends Debrid {
   AllDebrid(this.key);
   final String key;
+  final _batchFiles = _TtlCache<String, List<({String name, String? link})>>(
+    const Duration(minutes: 30),
+  );
 
   Future<Map> _post(String path, Map<String, String> form) async {
     final answer = await _json(
@@ -461,6 +520,16 @@ class AllDebrid extends Debrid {
 
   @override
   Future<String> link(Release release, bool Function(String) wanted) async {
+    if (_batchFiles.get(release.hash) case final files?) {
+      try {
+        final file = await _post('link/unlock', {
+          'link': _linkIn(files, wanted),
+        });
+        if (file['link'] case final String url) return url;
+      } catch (_) {
+        _batchFiles.remove(release.hash);
+      }
+    }
     final added =
         ((await _post('magnet/upload', {
                   'magnets[]': release.magnet,
@@ -476,8 +545,10 @@ class AllDebrid extends Debrid {
       final held =
           ((await _post('magnet/files', {'id[]': id}))['magnets'] as List)
               .first;
+      final files = _files(held['files'] as List).toList();
+      _batchFiles.set(release.hash, files);
       final file = await _post('link/unlock', {
-        'link': _linkIn(_files(held['files'] as List).toList(), wanted),
+        'link': _linkIn(files, wanted),
       });
       return file['link'] ?? (throw StateError('Not ready yet'));
     } catch (_) {
@@ -491,6 +562,9 @@ class AllDebrid extends Debrid {
 class DebridLink extends Debrid {
   DebridLink(this.key);
   final String key;
+  final _batchLinks = _TtlCache<String, List<({String name, String? link})>>(
+    const Duration(minutes: 30),
+  );
 
   Future<dynamic> _call(
     String method,
@@ -513,16 +587,21 @@ class DebridLink extends Debrid {
 
   @override
   Future<String> link(Release release, bool Function(String) wanted) async {
+    if (_batchLinks.get(release.hash) case final files?) {
+      return _linkIn(files, wanted);
+    }
     final torrent = await _call('POST', 'seedbox/add', {
       'url': release.magnet,
       'wait': false,
     });
     try {
       if (torrent['downloadPercent'] != 100) throw StateError('Not cached');
-      return _linkIn([
+      final files = [
         for (final f in torrent['files'] as List)
-          (name: '${f['name']}', link: f['downloadUrl']),
-      ], wanted);
+          (name: '${f['name']}', link: f['downloadUrl'] as String?),
+      ];
+      _batchLinks.set(release.hash, files);
+      return _linkIn(files, wanted);
     } catch (_) {
       // Nothing is left downloading on the account.
       await _call(
@@ -550,12 +629,19 @@ class PeerEngine {
   static Future<String>? api;
 
   static String? _current;
+  static Object? _currentId;
+  static List<String>? _currentFiles;
   static int? _pid;
   static AppLifecycleListener? _exit;
 
   static bool get available =>
       (Platform.isLinux || Platform.isWindows || Platform.isMacOS) &&
       File(program).existsSync();
+
+  /// Starts rqbit in the background on desktop so it is already listening and DHT-bootstrapped before a torrent plays.
+  static void warmUp() {
+    if (available && api == null) _running().then((_) {}, onError: (_) {});
+  }
 
   /// Where rqbit streams the file [wanted] picks in [release].
   static Future<String> stream(
@@ -570,6 +656,8 @@ class PeerEngine {
       api = null;
     }
     _current = null;
+    _currentId = null;
+    _currentFiles = null;
     return _stream(await _running(), release, wanted);
   }
 
@@ -591,15 +679,36 @@ class PeerEngine {
             ? 'text/plain'
             : 'application/json', // rqbit refuses JSON sent as anything else
     );
+
+    // Another episode of the same batch already loaded in rqbit: switch the active file without re-resolving metadata.
+    if (_current == release.hash &&
+        _currentId != null &&
+        _currentFiles != null) {
+      final pick = pickFile(_currentFiles!, wanted);
+      if (pick == null) throw StateError('No such episode in the torrent');
+      try {
+        await post('/torrents/$_currentId/update_only_files', {
+          'only_files': [pick],
+        });
+        return '$base/torrents/$_currentId/stream/$pick';
+      } on HttpException {
+        // Torrent was removed from rqbit: fall through and re-add it.
+        _current = null;
+        _currentId = null;
+        _currentFiles = null;
+      }
+    }
+
     final files =
         (await post(
               '/torrents?list_only=true',
               release.magnet,
             ))['details']['files']
             as List;
-    final pick = pickFile([
+    final names = [
       for (final f in files) '${(f['components'] as List?)?.last ?? f['name']}',
-    ], wanted);
+    ];
+    final pick = pickFile(names, wanted);
     if (pick == null) throw StateError('No such episode in the torrent');
     if (_current case final old? when old != release.hash) {
       await post('/torrents/$old/delete').catchError((_) {});
@@ -608,7 +717,7 @@ class PeerEngine {
       '/torrents?overwrite=true&only_files=$pick',
       release.magnet,
     );
-    final id = added['id'];
+    final id = added['id'] as Object;
     // Already added for another episode of the same batch: it fetches this one's file instead. (A torrent just
     // added has it already, and can't be changed while it starts.)
     if (added['details']['files'][pick]['included'] != true) {
@@ -617,6 +726,8 @@ class PeerEngine {
       });
     }
     _current = release.hash;
+    _currentId = id;
+    _currentFiles = names;
     return '$base/torrents/$id/stream/$pick';
   }
 
@@ -655,12 +766,12 @@ class PeerEngine {
         },
       );
       final base = 'http://127.0.0.1:$port';
-      for (var i = 0; i < 100; i++) {
+      for (var i = 0; i < 200; i++) {
         try {
           await _json(http.Request('GET', Uri.parse('$base/')));
           return base;
         } catch (_) {
-          await Future.delayed(const Duration(milliseconds: 100));
+          await Future.delayed(const Duration(milliseconds: 50));
         }
       }
       throw StateError('The torrent engine didn\'t start: ${log.join(' ')}');
@@ -692,6 +803,15 @@ class TorrentSource extends Source {
     : super('Torrents', 'https://nyaa.si');
 
   final Net net;
+  final _seadexCache = _TtlCache<int, List<Release>>(
+    const Duration(minutes: 10),
+  );
+  final _nyaaShowCache = _TtlCache<String, List<Release>>(
+    const Duration(minutes: 10),
+  );
+  final _seededCache = _TtlCache<String, ({int seeders, bool trusted})>(
+    const Duration(minutes: 10),
+  );
 
   // shortcut: no manual matching; the search titles come from AniList. Search Nyaa here if titles prove unreliable.
   @override
@@ -768,7 +888,7 @@ class TorrentSource extends Source {
           _wholeSeason(held, r.title, season);
     }
 
-    final found = await Future.wait([
+    final candidates = [
       for (final r in releases)
         if (holds(r) &&
             (!dub ||
@@ -776,22 +896,29 @@ class TorrentSource extends Source {
                   r'dual[- ]?audio|\bdub',
                   caseSensitive: false,
                 ).hasMatch(r.title)))
+          r,
+    ];
+    final debrids = Debrid.saved;
+    final hashes = [for (final r in candidates) r.hash];
+    // Run Nyaa page seeder lookups and debrid cache checks in parallel instead of serially.
+    final (found, ready) = await (
+      Future.wait([
+        for (final r in candidates)
           r.page == null ? Future.value(r) : _seeded(r),
-    ]);
-    // What each service has ready; null for one that only says so once a release is tried, or can't be asked now.
-    final hashes = [for (final r in found) r.hash];
-    final ready = hashes.isEmpty
-        ? const <Set<String>?>[]
-        : await Future.wait([
-            for (final debrid in Debrid.saved)
-              switch (debrid.cached(hashes)) {
-                final check? => check.then<Set<String>?>(
-                  (has) => has,
-                  onError: (_) => null,
-                ),
-                null => Future<Set<String>?>.value(),
-              },
-          ]);
+      ]),
+      hashes.isEmpty
+          ? Future.value(const <Set<String>?>[])
+          : Future.wait([
+              for (final debrid in debrids)
+                switch (debrid.cached(hashes)) {
+                  final check? => check.then<Set<String>?>(
+                    (has) => has,
+                    onError: (_) => null,
+                  ),
+                  null => Future<Set<String>?>.value(),
+                },
+            ]),
+    ).wait;
     final cached = {for (final has in ready) ...?has};
     // With every service's word on what it can play, the rest is left out.
     final onlyCached =
@@ -800,13 +927,27 @@ class TorrentSource extends Source {
       found,
       cached,
       group: Settings.torrentGroup(show),
-    ).where((r) => !onlyCached || cached.contains(r.hash)).take(6);
+    ).where((r) => !onlyCached || cached.contains(r.hash)).take(6).toList();
+    // Pre-warm rqbit on desktop when the top release isn't already debrid-cached.
+    if (PeerEngine.available &&
+        ranked.isNotEmpty &&
+        !cached.contains(ranked.first.hash)) {
+      PeerEngine.warmUp();
+    }
     return [
       for (final r in ranked)
         VideoStream(
           _label(r, cached.contains(r.hash)),
           await HlsProxy.deferred(() async {
-            final url = await play(r, wanted);
+            // Skip debrid services that already reported they do not have this hash cached.
+            final eligible = [
+              for (var i = 0; i < debrids.length; i++)
+                if (i >= ready.length ||
+                    ready[i] == null ||
+                    ready[i]!.contains(r.hash))
+                  debrids[i],
+            ];
+            final url = await play(r, wanted, debrids: eligible);
             // The next episodes rank this group first, so a show doesn't change hands halfway.
             if (r.group case final group?) {
               Settings.rememberTorrentGroup(show, group);
@@ -823,6 +964,7 @@ class TorrentSource extends Source {
   Future<List<Release>> curatedReleases(Map media, Map zip) async {
     final id = media['id'] ?? zip['mappings']?['anilist_id'];
     if (id is! int) return const [];
+    if (_seadexCache.get(id) case final cached?) return cached;
     try {
       final json = jsonDecode(
         await net.text(
@@ -831,10 +973,12 @@ class TorrentSource extends Source {
         ),
       );
       final title = media['title'] as Map?;
-      return seadexReleases(
+      final picks = seadexReleases(
         json,
         '${title?['english'] ?? title?['romaji'] ?? ''}'.trim(),
       );
+      _seadexCache.set(id, picks);
+      return picks;
     } catch (_) {
       return const [];
     }
@@ -842,9 +986,21 @@ class TorrentSource extends Source {
 
   /// [r] with the seeders its Nyaa page shows, which SeaDex doesn't list; as it was when the page can't be read.
   Future<Release> _seeded(Release r) async {
-    if (!r.page!.startsWith('https://nyaa.si/view/')) return r;
+    final url = r.page!;
+    if (!url.startsWith('https://nyaa.si/view/')) return r;
+    if (_seededCache.get(url) case final page?) {
+      return Release(
+        r.title,
+        r.hash,
+        seeders: page.seeders,
+        trusted: page.trusted,
+        curated: r.curated,
+        files: r.files,
+      );
+    }
     try {
-      final page = nyaaPage(await net.text(r.page!));
+      final page = nyaaPage(await net.text(url));
+      _seededCache.set(url, page);
       return Release(
         r.title,
         r.hash,
@@ -870,28 +1026,40 @@ class TorrentSource extends Source {
         '$base/?page=rss&c=1_2&f=0&q=${Uri.encodeQueryComponent(query)}$sort';
     Object? failure;
     var answered = false;
+    final showUrls = <String>{
+      for (final t in searchTitles(media, zip)) q(t, '&s=seeders&o=desc'),
+    };
+    final urls = <String>{
+      ...showUrls,
+      for (final t in searchTitles(media, zip)) ...[
+        q('$t ${epNumber(absolute).padLeft(2, '0')}'),
+        if (absolute != n) q('$t ${epNumber(n).padLeft(2, '0')}'),
+        // A sequel's episode named by its season: "Show S2 - 05".
+        if (season > 1) q('$t S$season ${epNumber(n).padLeft(2, '0')}'),
+      ],
+    };
     final pages = await Future.wait([
-      for (final url in {
-        for (final t in searchTitles(media, zip)) ...[
-          q(t, '&s=seeders&o=desc'),
-          q('$t ${epNumber(absolute).padLeft(2, '0')}'),
-          if (absolute != n) q('$t ${epNumber(n).padLeft(2, '0')}'),
-          // A sequel's episode named by its season: "Show S2 - 05".
-          if (season > 1) q('$t S$season ${epNumber(n).padLeft(2, '0')}'),
-        ],
-      })
-        net
-            .text(url)
-            .then(
-              (page) {
-                answered = true;
-                return nyaaReleases(page);
-              },
-              onError: (Object e) {
-                failure = e;
-                return <Release>[];
-              },
-            ),
+      for (final url in urls)
+        if (showUrls.contains(url) && _nyaaShowCache.get(url) != null)
+          () async {
+            answered = true;
+            return _nyaaShowCache.get(url)!;
+          }()
+        else
+          net
+              .text(url)
+              .then(
+                (page) {
+                  answered = true;
+                  final found = nyaaReleases(page);
+                  if (showUrls.contains(url)) _nyaaShowCache.set(url, found);
+                  return found;
+                },
+                onError: (Object e) {
+                  failure = e;
+                  return <Release>[];
+                },
+              ),
     ]);
     // Nyaa is down, rather than without the show.
     if (!answered && failure != null) throw failure!;
@@ -906,9 +1074,13 @@ class TorrentSource extends Source {
   /// The address the release plays from: the first debrid service with it cached, else rqbit's. Throws when neither
   /// can play it, and the player moves on to the next release.
   @visibleForTesting
-  static Future<String> play(Release r, bool Function(String) wanted) async {
+  static Future<String> play(
+    Release r,
+    bool Function(String) wanted, {
+    List<Debrid>? debrids,
+  }) async {
     Object error = StateError('No debrid service has it cached');
-    for (final debrid in Debrid.saved) {
+    for (final debrid in debrids ?? Debrid.saved) {
       try {
         return await debrid.link(r, wanted);
       } catch (e) {
