@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:aniview/settings.dart';
 import 'package:aniview/sources.dart';
 import 'package:aniview/torrent.dart';
+import 'package:aniview/torrent_engine.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -26,6 +27,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     await Settings.load();
     debridWait = Duration.zero;
+    PeerEngine.builtInEnabled = false;
   });
 
   test('release and file names say which episodes they hold', () {
@@ -897,6 +899,80 @@ void main() {
     expect(await pm.link(batch, (n) => episodesIn(n).from == 1), 'https://pm/1');
     expect(await pm.link(batch, (n) => episodesIn(n).from == 2), 'https://pm/2');
     expect(pmCalls, 1);
+  });
+
+  test('rqbit uses .torrent fast path to skip list_only metadata fetch', () async {
+    final program = File(
+      '${(await Directory.systemTemp.createTemp()).path}/rqbit',
+    )..createSync();
+    addTearDown(() async {
+      PeerEngine.api = null;
+      await program.parent.delete(recursive: true);
+    });
+    PeerEngine.program = program.path;
+    PeerEngine.api = Future.value('http://rqbit.test');
+    final infoBytes = bencodeEncode({
+      'name': 'Batch',
+      'piece length': 16384,
+      'pieces': Uint8List(20),
+      'files': [
+        {
+          'length': 100,
+          'path': ['Show - 01.mkv'],
+        },
+        {
+          'length': 100,
+          'path': ['Show - 02.mkv'],
+        },
+      ],
+    });
+    final hash = bytesToHex(sha1Bytes(infoBytes));
+    final torrentBytes = bencodeEncode({
+      'announce': 'http://tracker.test/announce',
+      'info': bencodeDecode(infoBytes) as Object,
+    });
+
+    final rqbitPaths = <String>[];
+    String? postContentType;
+    httpClient = MockClient((request) async {
+      if (request.url.toString() == 'https://nyaa.si/download/123.torrent') {
+        return http.Response.bytes(torrentBytes, 200);
+      }
+      rqbitPaths.add(
+        request.url.hasQuery
+            ? '${request.url.path}?${request.url.query}'
+            : request.url.path,
+      );
+      if (request.url.path == '/torrents') {
+        postContentType = request.headers['content-type'];
+        return http.Response(
+          jsonEncode({
+            'id': 9,
+            'details': {
+              'files': [
+                {'name': 'Show - 01.mkv', 'included': false},
+                {'name': 'Show - 02.mkv', 'included': true},
+              ],
+            },
+          }),
+          200,
+        );
+      }
+      return http.Response('{}', 200);
+    });
+
+    final url = await PeerEngine.stream(
+      Release(
+        '[G] Show (01-02)',
+        hash,
+        torrentUrl: 'https://nyaa.si/download/123.torrent',
+      ),
+      (name) => episodesIn(name).from == 2,
+    );
+    expect(url, 'http://rqbit.test/torrents/9/stream/1');
+    expect(rqbitPaths, isNot(contains('/torrents?list_only=true')));
+    expect(rqbitPaths, contains('/torrents?overwrite=true&only_files=1'));
+    expect(postContentType, startsWith('application/octet-stream'));
   });
 }
 

@@ -12,6 +12,7 @@ import 'hls_proxy.dart';
 import 'metadata.dart';
 import 'settings.dart';
 import 'sources.dart';
+import 'torrent_engine.dart';
 
 /// How SeaDex's editors rate a release: the best one for the show, or an alternative to it.
 enum Curated { best, alt }
@@ -26,6 +27,7 @@ class Release {
     this.curated,
     this.files,
     this.page,
+    this.torrentUrl,
   });
   final String title, hash;
   final int seeders;
@@ -40,16 +42,33 @@ class Release {
   /// Its page on Nyaa, which shows its seeders, for one found on SeaDex.
   final String? page;
 
+  /// Direct `.torrent` file URL (e.g. Nyaa's `/download/<id>.torrent`), which avoids slow BEP-9 magnet metadata waits.
+  final String? torrentUrl;
+
   /// The group that released it: the "[Group]" its title starts with.
   String? get group => _groupTag.firstMatch(title)?[1];
 
+  static const defaultTrackers = [
+    'http://nyaa.tracker.wf:7777/announce',
+    'udp://tracker.opentrackr.org:1337/announce',
+    'udp://open.stealth.si:80/announce',
+    'udp://tracker.torrent.eu.org:451/announce',
+    'udp://exodus.desync.com:6969/announce',
+  ];
+
   String get magnet =>
       'magnet:?xt=urn:btih:$hash&dn=${Uri.encodeQueryComponent(title)}'
-      '&tr=${Uri.encodeQueryComponent('http://nyaa.tracker.wf:7777/announce')}'
-      '&tr=${Uri.encodeQueryComponent('udp://tracker.opentrackr.org:1337/announce')}';
+      '${[for (final tr in defaultTrackers) '&tr=${Uri.encodeQueryComponent(tr)}'].join()}';
 }
 
 final _groupTag = RegExp(r'^\[([^\]]+)\]');
+
+String? _nyaaTorrentUrl(String? linkOrView) {
+  if (linkOrView == null) return null;
+  if (linkOrView.endsWith('.torrent')) return linkOrView;
+  final view = RegExp(r'^https://nyaa\.si/view/(\d+)').firstMatch(linkOrView);
+  return view == null ? null : 'https://nyaa.si/download/${view[1]}.torrent';
+}
 
 /// The releases in a Nyaa RSS page.
 List<Release> nyaaReleases(String rss) => [
@@ -60,6 +79,7 @@ List<Release> nyaaReleases(String rss) => [
         hash.toLowerCase(),
         seeders: int.tryParse(_tag(item[1]!, 'nyaa:seeders') ?? '') ?? 0,
         trusted: _tag(item[1]!, 'nyaa:trusted') == 'Yes',
+        torrentUrl: _nyaaTorrentUrl(_tag(item[1]!, 'link')),
       ),
 ];
 
@@ -88,6 +108,7 @@ List<Release> seadexReleases(Map json, String show) => [
               '${f['name']}'.split('/').last,
           ],
           page: '${t['url']}',
+          torrentUrl: _nyaaTorrentUrl('${t['url']}'),
         ),
 ];
 
@@ -613,10 +634,11 @@ class DebridLink extends Debrid {
   }
 }
 
-/// Peer-to-peer streaming through rqbit, a torrent engine shipped beside the app on desktop and run as a local HTTP
-/// server, as Stremio runs its own. One torrent at a time: the last one is deleted, with what it fetched, when another
-/// starts.
-// shortcut: desktop only; Android needs rqbit built for it with the NDK, and iOS can't run a second program.
+/// Peer-to-peer streaming engine for all platforms:
+/// - Desktop (Linux, Windows, macOS): uses `rqbit` bundled beside the app when present, falling back to the
+///   in-process [BuiltInTorrentEngine] if `rqbit` is unavailable.
+/// - Mobile (Android, iOS): runs [BuiltInTorrentEngine] in-process over a loopback HTTP Range server.
+/// One torrent at a time: switching torrents cleans up the previous one and its temporary files.
 class PeerEngine {
   /// The rqbit program beside the app's own; replaced in tests.
   @visibleForTesting
@@ -628,23 +650,63 @@ class PeerEngine {
   @visibleForTesting
   static Future<String>? api;
 
+  /// Whether the in-process [BuiltInTorrentEngine] is enabled (true on all platforms; tests can turn it off to
+  /// exercise debrid-only paths).
+  @visibleForTesting
+  static bool builtInEnabled = true;
+
   static String? _current;
   static Object? _currentId;
   static List<String>? _currentFiles;
   static int? _pid;
   static AppLifecycleListener? _exit;
 
-  static bool get available =>
+  /// Whether the bundled `rqbit` desktop helper is present.
+  static bool get hasRqbit =>
       (Platform.isLinux || Platform.isWindows || Platform.isMacOS) &&
       File(program).existsSync();
 
+  /// Peer-to-peer streaming is available on all platforms (via `rqbit` on desktop or [BuiltInTorrentEngine]).
+  static bool get available => hasRqbit || builtInEnabled;
+
   /// Starts rqbit in the background on desktop so it is already listening and DHT-bootstrapped before a torrent plays.
   static void warmUp() {
-    if (available && api == null) _running().then((_) {}, onError: (_) {});
+    if (hasRqbit && api == null) _running().then((_) {}, onError: (_) {});
   }
 
-  /// Where rqbit streams the file [wanted] picks in [release].
+  /// Stops any active P2P torrent and cleans up its temporary files.
+  static Future<void> stop() async {
+    await BuiltInTorrentEngine.instance.stop();
+    if (_pid case final pid?) {
+      Process.killPid(pid);
+      _pid = null;
+    }
+    api = null;
+    _current = null;
+    _currentId = null;
+    _currentFiles = null;
+  }
+
+  /// Where the peer engine streams the file [wanted] picks in [release].
   static Future<String> stream(
+    Release release,
+    bool Function(String) wanted,
+  ) async {
+    if (hasRqbit || api != null) {
+      try {
+        return await _streamWithRqbit(release, wanted);
+      } catch (_) {
+        if (!builtInEnabled) rethrow;
+        // Desktop rqbit failed to start or crashed: fall back to the built-in Dart BitTorrent engine.
+      }
+    }
+    if (!builtInEnabled) {
+      throw StateError('No peer-to-peer torrent engine is available');
+    }
+    return _streamWithBuiltIn(release, wanted);
+  }
+
+  static Future<String> _streamWithRqbit(
     Release release,
     bool Function(String) wanted,
   ) async {
@@ -661,6 +723,44 @@ class PeerEngine {
     return _stream(await _running(), release, wanted);
   }
 
+  static Future<Uint8List?> _fetchTorrentBytes(String? url) async {
+    if (url == null || url.isEmpty) return null;
+    try {
+      final response = await apiClient
+          .get(Uri.parse(url), headers: const {'User-Agent': userAgent})
+          .timeout(const Duration(seconds: 6));
+      if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
+        return response.bodyBytes;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<String> _streamWithBuiltIn(
+    Release release,
+    bool Function(String) wanted,
+  ) async {
+    TorrentMeta? meta;
+    if (await _fetchTorrentBytes(release.torrentUrl) case final bytes?) {
+      try {
+        final parsed = TorrentMeta.fromTorrentBytes(bytes);
+        if (parsed.infoHashHex == release.hash.toLowerCase()) {
+          meta = parsed;
+        }
+      } catch (_) {}
+    }
+    final trackers = {
+      ...?meta?.trackers,
+      ...Release.defaultTrackers,
+    }.toList();
+    return BuiltInTorrentEngine.instance.stream(
+      infoHashHex: release.hash,
+      trackers: trackers,
+      initialMeta: meta,
+      pickFileIndex: (names) => pickFile(names, wanted),
+    );
+  }
+
   /// Where rqbit answers, started unless it is already; a failed start is tried afresh next time.
   static Future<String> _running() => api ??= _start().catchError((Object e) {
     api = null;
@@ -672,13 +772,24 @@ class PeerEngine {
     Release release,
     bool Function(String) wanted,
   ) async {
-    Future<dynamic> post(String path, [Object body = '']) => _json(
-      http.Request('POST', Uri.parse('$base$path'))
-        ..body = body is String ? body : jsonEncode(body)
-        ..headers['content-type'] = body is String
-            ? 'text/plain'
-            : 'application/json', // rqbit refuses JSON sent as anything else
-    );
+    Future<dynamic> post(String path, [Object body = '']) {
+      final req = http.Request('POST', Uri.parse('$base$path'));
+      if (body is Uint8List) {
+        req
+          ..bodyBytes = body
+          ..headers['content-type'] = 'application/octet-stream';
+      } else if (body is String) {
+        req
+          ..body = body
+          ..headers['content-type'] = 'text/plain';
+      } else {
+        req
+          ..body = jsonEncode(body)
+          ..headers['content-type'] =
+              'application/json'; // rqbit refuses JSON sent as anything else
+      }
+      return _json(req);
+    }
 
     // Another episode of the same batch already loaded in rqbit: switch the active file without re-resolving metadata.
     if (_current == release.hash &&
@@ -699,15 +810,32 @@ class PeerEngine {
       }
     }
 
-    final files =
-        (await post(
-              '/torrents?list_only=true',
-              release.magnet,
-            ))['details']['files']
-            as List;
-    final names = [
-      for (final f in files) '${(f['components'] as List?)?.last ?? f['name']}',
-    ];
+    // Fast path: download `.torrent` over HTTPS (~100ms), pick the file locally, and skip `/torrents?list_only=true`
+    // and BEP-9 magnet metadata exchange completely.
+    Uint8List? torrentBytes;
+    List<String>? names;
+    if (await _fetchTorrentBytes(release.torrentUrl) case final bytes?) {
+      try {
+        final meta = TorrentMeta.fromTorrentBytes(bytes);
+        if (meta.infoHashHex == release.hash.toLowerCase()) {
+          torrentBytes = bytes;
+          names = [for (final f in meta.files) f.name];
+        }
+      } catch (_) {}
+    }
+
+    if (names == null) {
+      final files =
+          (await post(
+                '/torrents?list_only=true',
+                release.magnet,
+              ))['details']['files']
+              as List;
+      names = [
+        for (final f in files)
+          '${(f['components'] as List?)?.last ?? f['name']}',
+      ];
+    }
     final pick = pickFile(names, wanted);
     if (pick == null) throw StateError('No such episode in the torrent');
     if (_current case final old? when old != release.hash) {
@@ -715,7 +843,7 @@ class PeerEngine {
     }
     final added = await post(
       '/torrents?overwrite=true&only_files=$pick',
-      release.magnet,
+      torrentBytes ?? release.magnet,
     );
     final id = added['id'] as Object;
     // Already added for another episode of the same batch: it fetches this one's file instead. (A torrent just
@@ -761,7 +889,7 @@ class PeerEngine {
       await pidFile.writeAsString('${process.pid}');
       _exit ??= AppLifecycleListener(
         onExitRequested: () async {
-          if (_pid case final pid?) Process.killPid(pid);
+          await stop();
           return AppExitResponse.exit;
         },
       );
@@ -869,6 +997,7 @@ class TorrentSource extends Source {
             trusted: on.trusted,
             curated: r.curated,
             files: r.files,
+            torrentUrl: on.torrentUrl ?? r.torrentUrl,
           )
         else
           r,
@@ -996,6 +1125,7 @@ class TorrentSource extends Source {
         trusted: page.trusted,
         curated: r.curated,
         files: r.files,
+        torrentUrl: r.torrentUrl,
       );
     }
     try {
@@ -1008,6 +1138,7 @@ class TorrentSource extends Source {
         trusted: page.trusted,
         curated: r.curated,
         files: r.files,
+        torrentUrl: r.torrentUrl,
       );
     } catch (_) {
       return r;
