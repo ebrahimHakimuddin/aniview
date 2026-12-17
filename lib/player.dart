@@ -971,14 +971,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
               : 'Adjust timing (${subtitleDelayLabel(delay)})…',
       },
       options.entries.where((e) => e.value == subtitle).firstOrNull?.key ??
-          'off',
+          (subtitle == 'Off' ? 'off' : null),
       (picked) async {
         switch (picked) {
           case _syncOption:
             _openSync();
           case Subtitle s:
-            if (await player.showSubtitleFile(s.label) && mounted) {
-              setState(() => subtitle = s.label);
+            if (await player.showSubtitleFile(s.label)) {
+              if (mounted) setState(() => subtitle = s.label);
+            } else if (mounted) {
+              _hint(
+                'Could not load ${s.label} subtitles',
+                icon: Icons.subtitles_off_outlined,
+              );
             }
           case SubtitleTrack t:
             await _setSubtitle(t, t.name);
@@ -3164,7 +3169,7 @@ class _Choice<T> {
   const _Choice(this.title, this.options, this.selected, this.pick);
   final String title;
   final Map<T, String> options;
-  final T selected;
+  final T? selected;
   final Future<void> Function(T) pick;
 }
 

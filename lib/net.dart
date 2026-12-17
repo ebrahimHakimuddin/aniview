@@ -96,7 +96,7 @@ class HttpNet implements Net {
 
   @override
   Future<String> text(String url, {Map<String, String>? headers}) async =>
-      (await _get(url, headers)).body;
+      utf8.decode((await _get(url, headers)).bodyBytes, allowMalformed: true);
 
   @override
   Future<Uint8List> bytes(String url, {Map<String, String>? headers}) async =>

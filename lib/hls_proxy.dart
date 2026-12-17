@@ -333,7 +333,7 @@ class HlsProxy {
           'vtt',
           charset: 'utf-8',
         );
-        response.write(normalizeWebVtt(utf8.decode(body)));
+        response.write(normalizeWebVtt(utf8.decode(body, allowMalformed: true)));
       } else {
         // Passed on as it arrives: players give up on a large segment that takes seconds to start.
         final body =
