@@ -12,6 +12,7 @@ import 'package:path/path.dart' as p;
 
 import 'anilist.dart';
 import 'hls_proxy.dart';
+import 'hls_remux.dart';
 import 'metadata.dart';
 import 'own_files.dart';
 import 'settings.dart';
@@ -1237,28 +1238,38 @@ class Downloads extends ChangeNotifier {
     }
   }
 
-  /// Joins the saved segments into one MP4 (no re-encoding) and drops them; returns why it couldn't, or null. An
-  /// episode that couldn't be joined stays an HLS playlist, which still plays.
+  /// Joins the saved segments into one MP4 (no re-encoding) and drops them; returns why it couldn't, or null.
+  /// Uses Android's MediaMuxer on Android, `ffmpeg` on desktop when installed, and the built-in pure-Dart
+  /// [remuxHlsToMp4] on iOS and as an automatic fallback whenever `ffmpeg` or native remuxing isn't available.
   Future<String?> _toMp4(Download d, Directory dir) async {
-    // iOS cannot launch an ffmpeg executable. Its native player opens the saved playlist directly.
-    if (Platform.isIOS) return null;
     final video = '${d.name}.mp4';
     final out = '${dir.path}/$video';
     try {
       if (Platform.isAndroid) {
-        await AndroidApp.toMp4(dir.path, out);
+        try {
+          await AndroidApp.toMp4(dir.path, out);
+        } catch (_) {
+          await remuxHlsToMp4(dir.path, out);
+        }
+      } else if (Platform.isIOS) {
+        await remuxHlsToMp4(dir.path, out);
       } else {
-        // ponytail: desktop leans on the system's ffmpeg; without one on PATH the episode stays HLS. Bundle an
-        // ffmpeg (or a Dart TS-to-MP4 remuxer) if that's common on Windows/macOS.
-        final run = await Process.run('ffmpeg', [
-          '-y', '-v', 'error', '-allowed_extensions', 'ALL', //
-          '-i', 'index.m3u8', '-map', '0:v?', '-map', '0:a?', //
-          '-c', 'copy', '-movflags', '+faststart', './$video',
-        ], workingDirectory: dir.path);
-        if (run.exitCode != 0) throw Exception('${run.stderr}'.trim());
+        var remuxed = false;
+        try {
+          final run = await Process.run('ffmpeg', [
+            '-y', '-v', 'error', '-allowed_extensions', 'ALL', //
+            '-i', 'index.m3u8', '-map', '0:v?', '-map', '0:a?', //
+            '-c', 'copy', '-movflags', '+faststart', './$video',
+          ], workingDirectory: dir.path);
+          remuxed = run.exitCode == 0 && await File(out).exists();
+        } on ProcessException {
+          // ffmpeg not installed: fall through to the built-in pure-Dart remuxer.
+        }
+        if (!remuxed) {
+          if (await File(out).exists()) await File(out).delete();
+          await remuxHlsToMp4(dir.path, out);
+        }
       }
-    } on ProcessException {
-      return 'Downloaded · kept as HLS: install ffmpeg to save MP4s';
     } catch (e) {
       if (await File(out).exists()) await File(out).delete();
       return 'Downloaded · not saved as MP4: ${e is PlatformException ? e.message : e}';
