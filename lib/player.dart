@@ -147,6 +147,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
             ?.dub ??
         widget.dub,
     allowSubFallback: Settings.fallbackToSub,
+    preferOnline: Settings.preferOnline,
     fetch: _source != null || _siteName != null
         ? (e) => _fetchEpisode(e, dub: widget.dub)
         : null,
@@ -1665,7 +1666,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
               ),
               IgnorePointer(
                 key: const ValueKey('progress-notice'),
-                child: _ProgressOverlay(note: _progressNote),
+                child: _ProgressOverlay(
+                  note: _progressNote,
+                  controls: controls,
+                ),
               ),
               // Keyed too (see there): the party's indicator comes and goes with the controls, and its chat with the party.
               if (_inParty && (!controls || locked)) _partyIndicator(),
@@ -3270,9 +3274,12 @@ typedef _ProgressNoticeData = ({String title, String subtitle, IconData icon});
 
 /// Edge-hugging side banner that slides in from the right edge when watch progress syncs.
 class _ProgressOverlay extends StatefulWidget {
-  const _ProgressOverlay({required this.note});
+  const _ProgressOverlay({required this.note, required this.controls});
 
   final ValueNotifier<_ProgressNoticeData?> note;
+
+  /// While the controls show, it sits below their top bar instead of over its buttons.
+  final bool controls;
 
   @override
   State<_ProgressOverlay> createState() => _ProgressOverlayState();
@@ -3347,6 +3354,7 @@ class _ProgressOverlayState extends State<_ProgressOverlay>
   Widget build(BuildContext context) {
     final data = widget.note.value ?? _last;
     if (data == null) return const SizedBox.shrink();
+    final scheme = Theme.of(context).colorScheme;
     // Hug the physical right edge on every platform while keeping text clear of phone notches / TV overscan.
     final rightInset = isTv ? tvMargin : MediaQuery.paddingOf(context).right;
 
@@ -3354,8 +3362,12 @@ class _ProgressOverlayState extends State<_ProgressOverlay>
       right: false,
       child: Align(
         alignment: Alignment.topRight,
-        child: Padding(
-          padding: EdgeInsets.only(top: isTv ? 24 : 16),
+        child: AnimatedPadding(
+          padding: EdgeInsets.only(
+            top: (isTv ? 24 : 16) + (widget.controls ? 64 : 0),
+          ),
+          duration: motionMs(context, 200),
+          curve: Curves.easeOutCubic,
           child: RepaintBoundary(
             child: ClipRect(
               child: SlideTransition(
@@ -3363,20 +3375,14 @@ class _ProgressOverlayState extends State<_ProgressOverlay>
                 child: FadeTransition(
                   opacity: _curved,
                   child: DecoratedBox(
-                    // Dark in every theme, matching the player's hint pill, flush with the right edge.
                     decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: .72),
+                      color: scheme.surfaceContainerHigh,
                       borderRadius: const BorderRadius.horizontal(
                         left: Radius.circular(radiusLarge),
                       ),
                     ),
                     child: Padding(
-                      padding: EdgeInsets.fromLTRB(
-                        16,
-                        10,
-                        20 + rightInset,
-                        10,
-                      ),
+                      padding: EdgeInsets.fromLTRB(16, 10, 20 + rightInset, 10),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
@@ -3385,7 +3391,7 @@ class _ProgressOverlayState extends State<_ProgressOverlay>
                             size: 20,
                             color: data.icon == Icons.check_circle_rounded
                                 ? scheme.primary
-                                : Colors.white70,
+                                : scheme.onSurfaceVariant,
                           ),
                           const SizedBox(width: 10),
                           Column(
@@ -3394,19 +3400,19 @@ class _ProgressOverlayState extends State<_ProgressOverlay>
                             children: [
                               Text(
                                 data.title,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 14,
                                   fontWeight: FontWeight.w600,
-                                  color: Colors.white,
+                                  color: scheme.onSurface,
                                   height: 1.2,
                                 ),
                               ),
                               const SizedBox(height: 2),
                               Text(
                                 data.subtitle,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 12,
-                                  color: Colors.white70,
+                                  color: scheme.onSurfaceVariant,
                                   height: 1.2,
                                 ),
                               ),

@@ -835,6 +835,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
       value: Settings.fallbackToSub,
       onChanged: (v) => setState(() => Settings.fallbackToSub = v),
     ),
+    SwitchListTile(
+      title: const Text('Always stream when online'),
+      subtitle: const Text(
+        'Stream from the site instead of playing downloaded files while online',
+      ),
+      value: Settings.preferOnline,
+      onChanged: (v) => setState(() => Settings.preferOnline = v),
+    ),
     _Choice(
       title: 'Streaming quality',
       subtitle: 'Change it for one episode in the player',

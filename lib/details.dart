@@ -854,7 +854,12 @@ class _DetailsScreenState extends State<DetailsScreen> {
                 ),
               if (downloaded.isNotEmpty)
                 IconButton(
-                  tooltip: 'Delete ${downloaded.length} downloads',
+                  // Matches what confirmDeleteDownloads asks.
+                  tooltip: downloaded.every((d) => d.file != null)
+                      ? 'Stop using ${downloaded.length == 1 ? 'your file' : '${downloaded.length} of your files'}'
+                      : downloaded.length == 1
+                      ? 'Delete download'
+                      : 'Delete ${downloaded.length} downloads',
                   color: scheme.error,
                   icon: const Icon(Icons.delete_outline_rounded),
                   onPressed: () async {
@@ -2752,22 +2757,29 @@ class _EpisodeTile extends StatelessWidget {
       fit: StackFit.expand,
       children: [
         // Dimmed to 40% by the row's own colour over it: an Opacity costs a layer for each watched row on screen.
-        DecoratedBox(
-          position: DecorationPosition.foreground,
-          decoration: BoxDecoration(
-            color: watched
-                ? Color.alphaBlend(behind, scheme.surface).withValues(alpha: .6)
-                : null,
-          ),
-          child: Artwork(
-            episode.thumbnail,
-            placeholder: Center(
-              child: Text(
-                epNumber(episode.number),
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w600,
-                  color: scheme.onSurfaceVariant.withValues(alpha: .5),
+        // With nothing behind (TV, over the backdrop) there's no colour to match, so it fades for real.
+        Opacity(
+          opacity: watched && behind == Colors.transparent ? .4 : 1,
+          child: DecoratedBox(
+            position: DecorationPosition.foreground,
+            decoration: BoxDecoration(
+              color: watched && behind != Colors.transparent
+                  ? Color.alphaBlend(
+                      behind,
+                      scheme.surface,
+                    ).withValues(alpha: .6)
+                  : null,
+            ),
+            child: Artwork(
+              episode.thumbnail,
+              placeholder: Center(
+                child: Text(
+                  epNumber(episode.number),
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
+                    color: scheme.onSurfaceVariant.withValues(alpha: .5),
+                  ),
                 ),
               ),
             ),
@@ -2967,7 +2979,8 @@ class _DownloadButton extends StatelessWidget {
           ),
         ),
         DownloadStatus.done => IconButton(
-          tooltip: d!.ownFile
+          // Only files left where they are (desktop) are kept; copied-in ones are deleted.
+          tooltip: d!.file != null
               ? 'Plays from your file · tap to stop'
               : 'Downloaded · tap to delete',
           icon: Icon(Icons.download_done_rounded, color: scheme.primary),

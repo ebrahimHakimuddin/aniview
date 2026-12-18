@@ -49,6 +49,7 @@ class PlaybackSession {
     this.fetch,
     this.fetchSub,
     this.allowSubFallback = false,
+    this.preferOnline = false,
     this.downloadedDub,
     VideoStream? Function(Episode)? downloaded,
   }) : downloaded =
@@ -63,6 +64,7 @@ class PlaybackSession {
   final Map media;
   final bool dub;
   final bool allowSubFallback;
+  final bool preferOnline;
   final Future<List<VideoStream>> Function(Episode)? fetchSub;
   final bool Function(Episode)? downloadedDub;
   late bool playingDub = dub;
@@ -138,15 +140,28 @@ class PlaybackSession {
     final download = downloaded(target);
     List<VideoStream> found;
     var loadedDub = dub;
-    if (download != null) {
+    var usedDownload = false;
+    if (download != null && (!preferOnline || fetch == null)) {
       found = [download];
       loadedDub = downloadedDub?.call(target) ?? dub;
+      usedDownload = true;
     } else if (fetch case final fetch?) {
-      found = await fetch(target);
+      try {
+        found = await fetch(target);
+        if (generation != _openGeneration) return null;
+        if (found.isEmpty && dub && allowSubFallback && fetchSub != null) {
+          found = await fetchSub!(target);
+          loadedDub = false;
+        }
+      } catch (_) {
+        if (download == null) rethrow;
+        found = const [];
+      }
       if (generation != _openGeneration) return null;
-      if (found.isEmpty && dub && allowSubFallback && fetchSub != null) {
-        found = await fetchSub!(target);
-        loadedDub = false;
+      if (found.isEmpty && download != null) {
+        found = [download];
+        loadedDub = downloadedDub?.call(target) ?? dub;
+        usedDownload = true;
       }
     } else {
       throw Exception(
@@ -162,7 +177,7 @@ class PlaybackSession {
     }
     playingDub = loadedDub;
     streams = found;
-    fromDownload = download != null;
+    fromDownload = usedDownload;
     return (at: from);
   }
 

@@ -44,6 +44,21 @@ void main() {
   ShowEpisodes open({Source? site, bool signedIn = true}) =>
       ShowEpisodes(media, episodes, site: site, dub: false, signedIn: signedIn);
 
+  test('only a file left where it is says Stop using; a copied-in one is deleted', () {
+    downloaded(1, ownFiles);
+    downloaded(2, ownFiles);
+    items.last.file = '/videos/ep2.mkv';
+    final eps = open();
+    expect(
+      eps.labelFor(EpisodeAction.deleteDownload, episodes[0]),
+      'Delete download',
+    );
+    expect(
+      eps.labelFor(EpisodeAction.deleteDownload, episodes[1]),
+      'Stop using your file',
+    );
+  });
+
   test('offline, only downloaded episodes play, in either audio', () {
     downloaded(2, 'A', dub: true);
     downloaded(4, 'B');

@@ -136,9 +136,23 @@ class _Home extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ValueListenableBuilder(
     valueListenable: _downloadsLoaded,
-    builder: (context, loaded, home) =>
-        loaded ? home! : ColoredBox(color: scheme.surface),
+    builder: (context, loaded, home) => loaded ? home! : const _HomeSkeleton(),
     child: const HomeScreen(),
+  );
+}
+
+/// Home's rows, loading, for when no greeting covers the wait.
+class _HomeSkeleton extends StatelessWidget {
+  const _HomeSkeleton();
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    body: SafeArea(
+      child: ListView(
+        physics: const NeverScrollableScrollPhysics(),
+        children: const [RowSkeleton(), RowSkeleton(), RowSkeleton()],
+      ),
+    ),
   );
 }
 

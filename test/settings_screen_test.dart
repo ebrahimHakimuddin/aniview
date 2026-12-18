@@ -46,6 +46,7 @@ Map<String, List<String>> expectedRows() {
       'Skip filler episodes',
       'Preferred audio',
       'Use Sub when Dub is unavailable',
+      'Always stream when online',
       'Streaming quality',
       'Resume where you left off',
       'Play next episode automatically',

@@ -121,46 +121,50 @@ extension _DeskPlayer on _PlayerScreenState {
     behavior: HitTestBehavior.opaque,
     onPanStart: (_) => windowManager.startDragging(),
     onDoubleTap: Pip.leave,
-    child: AnimatedOpacity(
-      opacity: controls ? 1 : 0,
-      duration: motionMs(context, 150),
-      child: ColoredBox(
-        color: const Color(0x66000000),
-        child: Stack(
-          children: [
-            Center(
-              child: IconButton(
-                tooltip: player.state.playing ? 'Pause' : 'Play',
-                iconSize: 40,
-                icon: Icon(
-                  player.state.playing
-                      ? Icons.pause_rounded
-                      : Icons.play_arrow_rounded,
+    // Faded-out buttons don't take clicks; dragging still moves the window.
+    child: IgnorePointer(
+      ignoring: !controls,
+      child: AnimatedOpacity(
+        opacity: controls ? 1 : 0,
+        duration: motionMs(context, 150),
+        child: ColoredBox(
+          color: const Color(0x66000000),
+          child: Stack(
+            children: [
+              Center(
+                child: IconButton(
+                  tooltip: player.state.playing ? 'Pause' : 'Play',
+                  iconSize: 40,
+                  icon: Icon(
+                    player.state.playing
+                        ? Icons.pause_rounded
+                        : Icons.play_arrow_rounded,
+                  ),
+                  onPressed: _click,
                 ),
-                onPressed: _click,
               ),
-            ),
-            Align(
-              alignment: Alignment.topLeft,
-              child: IconButton(
-                tooltip: 'Back to the full window  (P)',
-                icon: const Icon(Icons.open_in_full_rounded, size: 20),
-                onPressed: Pip.leave,
+              Align(
+                alignment: Alignment.topLeft,
+                child: IconButton(
+                  tooltip: 'Back to the full window  (P)',
+                  icon: const Icon(Icons.open_in_full_rounded, size: 20),
+                  onPressed: Pip.leave,
+                ),
               ),
-            ),
-            Align(
-              alignment: Alignment.topRight,
-              child: IconButton(
-                tooltip: 'Close',
-                icon: const Icon(Icons.close_rounded, size: 20),
-                onPressed: () async {
-                  // First the window: leaving a party asks, which needs the room.
-                  await Pip.leave();
-                  if (mounted) Navigator.maybePop(context);
-                },
+              Align(
+                alignment: Alignment.topRight,
+                child: IconButton(
+                  tooltip: 'Close',
+                  icon: const Icon(Icons.close_rounded, size: 20),
+                  onPressed: () async {
+                    // First the window: leaving a party asks, which needs the room.
+                    await Pip.leave();
+                    if (mounted) Navigator.maybePop(context);
+                  },
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     ),
