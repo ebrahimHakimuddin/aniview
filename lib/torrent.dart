@@ -1074,6 +1074,7 @@ class TorrentSource extends Source {
       found,
       cached,
       group: Settings.torrentGroup(show),
+      maxHeight: Settings.streamQuality,
     ).where((r) => !onlyCached || cached.contains(r.hash)).take(6).toList();
     // Pre-warm rqbit on desktop when the top release isn't already debrid-cached.
     if (PeerEngine.available &&
@@ -1272,19 +1273,34 @@ List<String> searchTitles(Map media, Map zip, {int max = 4}) {
   ].take(max).toList();
 }
 
+final _releaseHeight = RegExp(
+  r'\b(2160|1080|720|540|480|360)p\b',
+  caseSensitive: false,
+);
+
 /// [releases] best first: cached on the debrid service, from the [group] last played for the show, SeaDex's best
-/// then its alternatives, from a trusted uploader, 1080p, one episode rather than a whole season, then the most
-/// seeded. A dead torrent is left out unless cached.
+/// then its alternatives, from a trusted uploader, 1080p (or sharpest within [maxHeight] when set), one episode
+/// rather than a whole season, then the most seeded. A dead torrent is left out unless cached.
 List<Release> rankReleases(
   List<Release> releases,
   Set<String> cached, {
   String? group,
+  int maxHeight = 0,
 }) {
   int flag(bool b) => b ? 1 : 0;
   // What each is ranked by, the most telling first; read once each, as the sort compares a release many times.
   List<int> rank(Release r) {
     final held = episodesIn(r.title);
+    final h = int.tryParse(_releaseHeight.firstMatch(r.title)?[1] ?? '');
     return [
+      if (maxHeight > 0) ...[
+        h == null
+            ? 1
+            : h <= maxHeight
+            ? 2
+            : 0,
+        if (h == null) 0 else h <= maxHeight ? h : -h,
+      ],
       flag(cached.contains(r.hash)),
       flag(group != null && r.group == group),
       switch (r.curated) {

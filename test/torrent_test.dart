@@ -974,6 +974,22 @@ void main() {
     expect(rqbitPaths, contains('/torrents?overwrite=true&only_files=1'));
     expect(postContentType, startsWith('application/octet-stream'));
   });
+
+  test('rankReleases respects maxHeight quality cap when set', () {
+    final releases = [
+      const Release('[SubsPlease] Show - 01 (1080p)', 'a', seeders: 200, trusted: true),
+      const Release('[SubsPlease] Show - 01 (720p)', 'b', seeders: 40, trusted: true),
+      const Release('[SubsPlease] Show - 01 (480p)', 'c', seeders: 10, trusted: true),
+    ];
+    expect(
+      rankReleases(releases, const {}, maxHeight: 720).map((r) => r.hash),
+      ['b', 'c', 'a'],
+    );
+    expect(
+      rankReleases(releases, const {}, maxHeight: 0).map((r) => r.hash),
+      ['a', 'b', 'c'],
+    );
+  });
 }
 
 class _DirectHttpOverrides extends HttpOverrides {}
