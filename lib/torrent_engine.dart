@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -687,6 +688,7 @@ class _PeerConn {
   final _have = <int>{};
   final inFlight = <_BlockKey>{};
   final _rx = BytesBuilder(copy: false);
+  int _rxNeed = 68;
   DateTime lastActivity = DateTime.now();
 
   bool get isClosed => _closed;
@@ -805,12 +807,15 @@ class _PeerConn {
     if (_closed) return;
     lastActivity = DateTime.now();
     _rx.add(chunk);
+    // Avoid copying/reallocating the receive buffer on every 1.4 KB TCP packet until a full frame is buffered.
+    if (_rx.length < _rxNeed) return;
     final data = _rx.takeBytes();
     var offset = 0;
 
     if (!_handshakeDone) {
       if (data.length < 68) {
         _rx.add(data);
+        _rxNeed = 68;
         return;
       }
       if (data[0] != 19 ||
@@ -828,13 +833,17 @@ class _PeerConn {
       sendInterested();
     }
 
+    var nextNeed = 4;
     while (offset + 4 <= data.length) {
       final len = ByteData.sublistView(data, offset, offset + 4).getUint32(0);
       if (len > 4 * 1024 * 1024) {
         close();
         return;
       }
-      if (offset + 4 + len > data.length) break;
+      if (offset + 4 + len > data.length) {
+        nextNeed = 4 + len;
+        break;
+      }
       if (len > 0) {
         final msgId = data[offset + 4];
         final payload = Uint8List.sublistView(
@@ -848,6 +857,9 @@ class _PeerConn {
     }
     if (offset < data.length) {
       _rx.add(Uint8List.sublistView(data, offset));
+      _rxNeed = (data.length - offset) < 4 ? 4 : nextNeed;
+    } else {
+      _rxNeed = 4;
     }
   }
 
@@ -966,6 +978,9 @@ class _TorrentSwarm {
   late List<bool> _completed;
   final _inFlight = <int, _InFlightPiece>{};
   final _waiters = <int, List<Completer<void>>>{};
+  // Hot RAM cache for the most recently verified pieces so sequential playback avoids immediate write-then-read disk stalls.
+  static const _maxCachedPieces = 3;
+  final _pieceCache = <int, Uint8List>{};
 
   // Disk-backed sparse file for verified pieces (serialized: dart:io RandomAccessFile forbids concurrent ops)
   RandomAccessFile? _store;
@@ -1128,11 +1143,26 @@ class _TorrentSwarm {
     return completer.future;
   }
 
-  Future<Uint8List> readRange(int globalOffset, int length) =>
-      _withStore((store) async {
-        await store.setPosition(globalOffset);
-        return store.read(length);
-      });
+  Future<Uint8List> readRange(int globalOffset, int length) {
+    final meta = _meta;
+    if (meta != null && length > 0) {
+      final pieceIdx = globalOffset ~/ meta.pieceLength;
+      final endPieceIdx = (globalOffset + length - 1) ~/ meta.pieceLength;
+      if (pieceIdx == endPieceIdx) {
+        final cached = _pieceCache[pieceIdx];
+        if (cached != null) {
+          final start = globalOffset - pieceIdx * meta.pieceLength;
+          return Future.value(
+            Uint8List.sublistView(cached, start, start + length),
+          );
+        }
+      }
+    }
+    return _withStore((store) async {
+      await store.setPosition(globalOffset);
+      return store.read(length);
+    });
+  }
 
   void addPeer(PeerEndpoint peer) {
     if (_disposed || _knownPeers.length >= 256) return;
@@ -1304,30 +1334,26 @@ class _TorrentSwarm {
     scheduleRequests(sender);
   }
 
-  Future<void> _commitPiece(int pieceIdx, Uint8List data) async {
+  void _commitPiece(int pieceIdx, Uint8List data) {
     final meta = _meta;
     if (_disposed || meta == null) return;
-    try {
-      await _withStore((store) async {
-        await store.setPosition(pieceIdx * meta.pieceLength);
-        await store.writeFrom(data);
-      });
-      if (_disposed) return;
-      _completed[pieceIdx] = true;
-      final waiting = _waiters.remove(pieceIdx);
-      if (waiting != null) {
-        for (final c in waiting) {
-          if (!c.isCompleted) c.complete();
-        }
-      }
-    } catch (e, s) {
-      final waiting = _waiters.remove(pieceIdx);
-      if (waiting != null) {
-        for (final c in waiting) {
-          if (!c.isCompleted) c.completeError(e, s);
-        }
+    // Serve from RAM immediately while persisting asynchronously to the sparse file for seeking.
+    _pieceCache.remove(pieceIdx);
+    _pieceCache[pieceIdx] = data;
+    while (_pieceCache.length > _maxCachedPieces) {
+      _pieceCache.remove(_pieceCache.keys.first);
+    }
+    _completed[pieceIdx] = true;
+    final waiting = _waiters.remove(pieceIdx);
+    if (waiting != null) {
+      for (final c in waiting) {
+        if (!c.isCompleted) c.complete();
       }
     }
+    _withStore((store) async {
+      await store.setPosition(pieceIdx * meta.pieceLength);
+      await store.writeFrom(data);
+    }).catchError((_) {});
   }
 
   void onPeerChoked(_PeerConn peer) {
@@ -1370,6 +1396,7 @@ class _TorrentSwarm {
       peer.close();
     }
     _peers.clear();
+    _pieceCache.clear();
     await _storeQueue.catchError((_) {});
     await _store?.close();
     _store = null;
@@ -1382,16 +1409,57 @@ class _TorrentSwarm {
 }
 
 // ---------------------------------------------------------------------------
-// Loopback HTTP Range streaming server (cross-platform, in-process)
+// Loopback HTTP Range streaming server (runs on a dedicated background Isolate)
 // ---------------------------------------------------------------------------
 
-/// Pure-Dart BitTorrent streaming engine: runs in-process on Android, iOS, macOS, Windows, and Linux without an
-/// external helper binary. Serves the active torrent file over an authenticated loopback HTTP Range server.
-class BuiltInTorrentEngine {
-  BuiltInTorrentEngine._();
-  static final instance = BuiltInTorrentEngine._();
+void _torrentIsolateMain(SendPort initReply) {
+  final commands = ReceivePort();
+  final worker = _BuiltInTorrentWorker();
+  var queue = Future<void>.value();
+  initReply.send(commands.sendPort);
 
+  commands.listen((msg) {
+    if (msg is! List || msg.length != 4) return;
+    final id = msg[0] as int;
+    final op = msg[1] as String;
+    final args = msg[2] as Map<String, Object?>;
+    final reply = msg[3] as SendPort;
+
+    queue = queue.then((_) async {
+      try {
+        Object? result;
+        switch (op) {
+          case 'prepare':
+            result = await worker.prepare(
+              infoHashHex: args['infoHashHex']! as String,
+              trackers: (args['trackers']! as List).cast<String>(),
+              storageDirPath: args['storageDir']! as String,
+              initialMeta: args['initialMeta'] as TorrentMeta?,
+              seedPeers: (args['seedPeers']! as List).cast<PeerEndpoint>(),
+            );
+          case 'focus':
+            result = worker.focus(
+              sessionId: args['sessionId']! as int,
+              fileIndex: args['fileIndex']! as int,
+            );
+          case 'stop':
+            await worker.stop();
+          case 'reset':
+            await worker.reset();
+          default:
+            throw StateError('Unknown torrent worker op: $op');
+        }
+        reply.send(<Object?>[id, true, result]);
+      } catch (e) {
+        reply.send(<Object?>[id, false, e.runtimeType.toString(), '$e']);
+      }
+    });
+  });
+}
+
+class _BuiltInTorrentWorker {
   static final _byteRange = RegExp(r'^bytes=(\d*)-(\d*)$');
+  static const _httpChunkSize = 128 * 1024;
   static final _token = base64Url
       .encode([for (var i = 0; i < 16; i++) Random.secure().nextInt(256)])
       .replaceAll('=', '');
@@ -1400,7 +1468,6 @@ class BuiltInTorrentEngine {
   _TorrentSwarm? _active;
   String? _activeHash;
   int _sessionId = 0;
-  Directory? _tempRoot;
 
   Future<HttpServer> _ensureServer() async {
     if (_server case final s?) return s;
@@ -1409,29 +1476,14 @@ class BuiltInTorrentEngine {
     return _server = server;
   }
 
-  Future<Directory> _storageDir() async {
-    if (_tempRoot case final dir?) return dir;
-    final temp = await getTemporaryDirectory();
-    final dir = Directory('${temp.path}/aniview-p2p');
-    if (await dir.exists()) {
-      await dir.delete(recursive: true).catchError((_) => dir);
-    }
-    await dir.create(recursive: true);
-    return _tempRoot = dir;
-  }
-
-  /// Starts or switches to [infoHashHex] and returns a loopback HTTP Range URL for the file selected by [pickFileIndex].
-  /// When [initialMeta] is provided (e.g. from a `.torrent` download), metadata is available immediately without BEP-9.
-  /// [seedPeers] is optional (used in tests or direct peer hints).
-  Future<String> stream({
+  Future<Map<String, Object?>> prepare({
     required String infoHashHex,
     required List<String> trackers,
-    required int? Function(List<String> fileNames) pickFileIndex,
+    required String storageDirPath,
     TorrentMeta? initialMeta,
     List<PeerEndpoint> seedPeers = const [],
-    Directory? storageDirOverride,
   }) async {
-    final server = await _ensureServer();
+    await _ensureServer();
     final hash = infoHashHex.toLowerCase();
 
     _TorrentSwarm swarm;
@@ -1442,11 +1494,10 @@ class BuiltInTorrentEngine {
       _active = null;
       _activeHash = null;
       _sessionId++;
-      final dir = storageDirOverride ?? await _storageDir();
       swarm = _TorrentSwarm(
         infoHash: hexToBytes(hash),
         trackers: trackers,
-        storageDir: dir,
+        storageDir: Directory(storageDirPath),
         initialMeta: initialMeta,
         seedPeers: seedPeers,
       );
@@ -1456,31 +1507,42 @@ class BuiltInTorrentEngine {
     }
 
     final meta = swarm.meta ?? await swarm.waitForMetadata();
-    final pick = pickFileIndex([for (final f in meta.files) f.name]);
-    if (pick == null || pick < 0 || pick >= meta.files.length) {
+    return {
+      'sessionId': _sessionId,
+      'fileNames': [for (final f in meta.files) f.name],
+    };
+  }
+
+  String focus({required int sessionId, required int fileIndex}) {
+    final server = _server;
+    final swarm = _active;
+    final meta = swarm?.meta;
+    if (server == null ||
+        swarm == null ||
+        meta == null ||
+        sessionId != _sessionId ||
+        fileIndex < 0 ||
+        fileIndex >= meta.files.length) {
       throw StateError('No such episode in the torrent');
     }
-    final file = meta.files[pick];
+    final file = meta.files[fileIndex];
     swarm.focusFile(file);
     final ext = file.name.contains('.')
         ? file.name.split('.').last.toLowerCase()
         : 'mkv';
-    return 'http://127.0.0.1:${server.port}/$_token/$_sessionId/$pick/stream.$ext';
+    return 'http://127.0.0.1:${server.port}/$_token/$_sessionId/$fileIndex/stream.$ext';
   }
 
-  /// Stops the active torrent and deletes its temporary files.
   Future<void> stop() async {
     await _active?.dispose();
     _active = null;
     _activeHash = null;
   }
 
-  @visibleForTesting
   Future<void> reset() async {
     await stop();
     await _server?.close(force: true);
     _server = null;
-    _tempRoot = null;
   }
 
   Future<void> _handle(HttpRequest request) async {
@@ -1542,7 +1604,7 @@ class BuiltInTorrentEngine {
         return await response.close();
       }
 
-      // Stream piece-by-piece as soon as each piece is SHA-1 verified.
+      // Stream in bounded chunks as soon as each piece is SHA-1 verified, keeping loopback memory flat.
       var cursor = file.offset + start;
       final globalEnd = file.offset + end;
       while (cursor <= globalEnd && !swarm.isDisposed) {
@@ -1553,11 +1615,13 @@ class BuiltInTorrentEngine {
           (pieceIdx + 1) * meta.pieceLength - 1,
           globalEnd,
         );
-        final chunkLen = pieceEnd - cursor + 1;
-        final chunk = await swarm.readRange(cursor, chunkLen);
-        response.add(chunk);
-        await response.flush();
-        cursor += chunkLen;
+        while (cursor <= pieceEnd && !swarm.isDisposed) {
+          final chunkLen = min(_httpChunkSize, pieceEnd - cursor + 1);
+          final chunk = await swarm.readRange(cursor, chunkLen);
+          response.add(chunk);
+          await response.flush();
+          cursor += chunkLen;
+        }
       }
     } catch (_) {
       try {
@@ -1578,4 +1642,132 @@ class BuiltInTorrentEngine {
         'avi' => ContentType('video', 'x-msvideo'),
         _ => ContentType('video', 'x-matroska'),
       };
+}
+
+/// Pure-Dart BitTorrent streaming engine: runs in a dedicated background [Isolate] on Android, iOS, macOS, Windows,
+/// and Linux so peer socket I/O, SHA-1 piece hashing, disk writes, and loopback HTTP Range streaming never contend
+/// with Flutter's UI/video frame loop.
+class BuiltInTorrentEngine {
+  BuiltInTorrentEngine._();
+  static final instance = BuiltInTorrentEngine._();
+
+  Isolate? _isolate;
+  SendPort? _workerPort;
+  ReceivePort? _responses;
+  Future<SendPort>? _starting;
+  int _nextId = 1;
+  final _pending = <int, Completer<Object?>>{};
+  Directory? _tempRoot;
+
+  Future<SendPort> _ensureWorker() {
+    if (_workerPort case final p?) return Future.value(p);
+    return _starting ??= _spawnWorker();
+  }
+
+  Future<SendPort> _spawnWorker() async {
+    final initPort = ReceivePort();
+    final responses = ReceivePort();
+    final isolate = await Isolate.spawn(
+      _torrentIsolateMain,
+      initPort.sendPort,
+      debugName: 'aniview-p2p',
+    );
+    final workerPort = await initPort.first as SendPort;
+    initPort.close();
+    responses.listen((msg) {
+      if (msg is! List || msg.length < 3) return;
+      final id = msg[0] as int;
+      final ok = msg[1] as bool;
+      final completer = _pending.remove(id);
+      if (completer == null || completer.isCompleted) return;
+      if (ok) {
+        completer.complete(msg[2]);
+      } else {
+        final type = msg[2] as String;
+        final text = msg.length > 3 ? msg[3] as String : 'Torrent error';
+        completer.completeError(
+          type == 'TimeoutException'
+              ? TimeoutException(text)
+              : StateError(text),
+        );
+      }
+    });
+    _isolate = isolate;
+    _workerPort = workerPort;
+    _responses = responses;
+    _starting = null;
+    return workerPort;
+  }
+
+  Future<T> _rpc<T>(String op, Map<String, Object?> args) async {
+    final port = await _ensureWorker();
+    final id = _nextId++;
+    final completer = Completer<Object?>();
+    _pending[id] = completer;
+    port.send(<Object?>[id, op, args, _responses!.sendPort]);
+    return await completer.future as T;
+  }
+
+  Future<Directory> _storageDir() async {
+    if (_tempRoot case final dir?) return dir;
+    final temp = await getTemporaryDirectory();
+    final dir = Directory('${temp.path}/aniview-p2p');
+    if (await dir.exists()) {
+      await dir.delete(recursive: true).catchError((_) => dir);
+    }
+    await dir.create(recursive: true);
+    return _tempRoot = dir;
+  }
+
+  /// Starts or switches to [infoHashHex] and returns a loopback HTTP Range URL for the file selected by [pickFileIndex].
+  /// When [initialMeta] is provided (e.g. from a `.torrent` download), metadata is available immediately without BEP-9.
+  /// [seedPeers] is optional (used in tests or direct peer hints).
+  Future<String> stream({
+    required String infoHashHex,
+    required List<String> trackers,
+    required int? Function(List<String> fileNames) pickFileIndex,
+    TorrentMeta? initialMeta,
+    List<PeerEndpoint> seedPeers = const [],
+    Directory? storageDirOverride,
+  }) async {
+    final dir = storageDirOverride ?? await _storageDir();
+    final prepared = await _rpc<Map<String, Object?>>('prepare', {
+      'infoHashHex': infoHashHex,
+      'trackers': trackers,
+      'storageDir': dir.path,
+      'initialMeta': initialMeta,
+      'seedPeers': seedPeers,
+    });
+    final sessionId = prepared['sessionId']! as int;
+    final fileNames = (prepared['fileNames']! as List).cast<String>();
+    final pick = pickFileIndex(fileNames);
+    if (pick == null || pick < 0 || pick >= fileNames.length) {
+      throw StateError('No such episode in the torrent');
+    }
+    return _rpc<String>('focus', {'sessionId': sessionId, 'fileIndex': pick});
+  }
+
+  /// Stops the active torrent and deletes its temporary files.
+  Future<void> stop() async {
+    if (_workerPort == null && _starting == null) return;
+    await _rpc<void>('stop', const {});
+  }
+
+  @visibleForTesting
+  Future<void> reset() async {
+    if (_workerPort != null || _starting != null) {
+      await _rpc<void>('reset', const {}).catchError((_) {});
+    }
+    _responses?.close();
+    _responses = null;
+    _isolate?.kill(priority: Isolate.immediate);
+    _isolate = null;
+    _workerPort = null;
+    _starting = null;
+    for (final c in _pending.values) {
+      if (!c.isCompleted) c.completeError(StateError('Torrent engine reset'));
+    }
+    _pending.clear();
+    _tempRoot = null;
+  }
 }
