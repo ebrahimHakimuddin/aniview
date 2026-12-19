@@ -302,6 +302,35 @@ class _MediaKitBackend extends PlayerBackend {
   /// apps. Only the files are listed.
   bool _hideEmbedded = false;
 
+  int _maxHeight = 0;
+  bool _exactHeight = false;
+  String? _appliedVideoTrack;
+
+  Future<void> _applyVideoQuality(
+    mk.Player mpv,
+    List<mk.VideoTrack> videoTracks,
+  ) async {
+    if (_maxHeight <= 0) {
+      if (_appliedVideoTrack != null) {
+        _appliedVideoTrack = null;
+        await mpv.setVideoTrack(mk.VideoTrack.auto());
+      }
+      return;
+    }
+    final tracks = [
+      for (final t in videoTracks)
+        if (t.h != null && t.h! > 0) t,
+    ]..sort((a, b) => b.h!.compareTo(a.h!));
+    if (tracks.length < 2) return;
+    final pick = _exactHeight
+        ? tracks.where((t) => t.h == _maxHeight).firstOrNull
+        : tracks.where((t) => t.h! <= _maxHeight).firstOrNull ?? tracks.last;
+    if (pick != null && pick.id != _appliedVideoTrack) {
+      _appliedVideoTrack = pick.id;
+      await mpv.setVideoTrack(pick);
+    }
+  }
+
   @override
   VideoController? video;
 
@@ -354,8 +383,9 @@ class _MediaKitBackend extends PlayerBackend {
         on({'error': e});
       }),
       s.subtitle.listen((lines) => on({'cues': lines.join('\n').trim()})),
-      s.tracks.listen(
-        (t) => on({
+      s.tracks.listen((t) {
+        if (_maxHeight > 0) _applyVideoQuality(mpv, t.video).ignore();
+        on({
           'audios': [
             for (final t in t.audio)
               if (t.id != 'auto' && t.id != 'no')
@@ -368,8 +398,8 @@ class _MediaKitBackend extends PlayerBackend {
                   !(_hideEmbedded && t.codec == 'mov_text'))
                 {'id': t.id, 'title': t.title, 'language': t.language},
           ],
-        }),
-      ),
+        });
+      }),
       s.width.listen((_) => _size(mpv, on)),
       s.height.listen((_) => _size(mpv, on)),
     ];
@@ -391,6 +421,7 @@ class _MediaKitBackend extends PlayerBackend {
     final mpv = _mpv;
     switch (method) {
       case 'open':
+        _appliedVideoTrack = null;
         _hideEmbedded =
             (args['subtitles']! as List).isNotEmpty &&
             !(args['url']! as String).startsWith('http');
@@ -455,7 +486,11 @@ class _MediaKitBackend extends PlayerBackend {
             _ => null,
           },
         );
-      // 'quality': mpv takes the stream's own pick, there's no cap to set yet.
+      case 'quality':
+        _maxHeight = (args['height'] as int?) ?? 0;
+        _exactHeight = (args['exact'] as bool?) ?? false;
+        _appliedVideoTrack = null;
+        await _applyVideoQuality(mpv, mpv.state.tracks.video);
     }
   }
 
