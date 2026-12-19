@@ -504,4 +504,19 @@ void main() {
     expect(offlineFallback.fromDownload, isTrue);
     expect(offlineFallback.streams, [local]);
   });
+
+  test('PlaybackSession.orderByQuality picks sharpest stream within maxHeight', () async {
+    const s1080 = VideoStream('SEV 1080p', 'https://example/1080.m3u8', {});
+    const s720 = VideoStream('SEV 720p', 'https://example/720.m3u8', {});
+    const s480 = VideoStream('SEV 480p', 'https://example/480.m3u8', {});
+    final session = PlaybackSession(
+      const [Episode(1, ref: '1')],
+      0,
+      maxHeight: 720,
+      downloaded: (_) => null,
+      fetch: (_) async => const [s1080, s480, s720],
+    );
+    await session.open(0, at: Duration.zero);
+    expect(session.streams, [s720, s480, s1080]);
+  });
 }

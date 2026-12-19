@@ -149,6 +149,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         widget.dub,
     allowSubFallback: Settings.fallbackToSub,
     preferOnline: Settings.preferOnline,
+    maxHeight: Settings.streamQuality,
     fetch: _source != null || _siteName != null
         ? (e) => _fetchEpisode(e, dub: widget.dub)
         : null,
