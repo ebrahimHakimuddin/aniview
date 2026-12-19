@@ -27,6 +27,7 @@ import 'site_listing.dart';
 import 'sources.dart';
 import 'states.dart';
 import 'stream_address.dart';
+import 'torrent.dart' show PeerEngine;
 import 'tracker.dart';
 import 'tv.dart';
 import 'ui.dart';
@@ -751,6 +752,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _party?.detach();
     _partySession?.leave().ignore();
     player.dispose();
+    PeerEngine.stopStream().ignore();
     if (Platform.isAndroid || Platform.isIOS) {
       ScreenBrightness().resetApplicationScreenBrightness();
     }

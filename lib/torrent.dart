@@ -674,7 +674,25 @@ class PeerEngine {
     if (hasRqbit && api == null) _running().then((_) {}, onError: (_) {});
   }
 
-  /// Stops any active P2P torrent and cleans up its temporary files.
+  /// Stops any active P2P stream and frees its temporary files while keeping desktop `rqbit` warm for the next play.
+  static Future<void> stopStream() async {
+    await BuiltInTorrentEngine.instance.stop();
+    final id = _currentId;
+    final running = api;
+    _current = null;
+    _currentId = null;
+    _currentFiles = null;
+    if (id != null && running != null) {
+      try {
+        final base = await running;
+        await apiClient
+            .post(Uri.parse('$base/torrents/$id/delete'))
+            .timeout(const Duration(seconds: 3));
+      } catch (_) {}
+    }
+  }
+
+  /// Stops any active P2P torrent and shuts down the desktop `rqbit` process if running.
   static Future<void> stop() async {
     await BuiltInTorrentEngine.instance.stop();
     if (_pid case final pid?) {
