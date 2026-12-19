@@ -31,11 +31,6 @@ const changelogGroups = <ChangelogGroup>[
         body: 'Torrents also play through Premiumize, AllDebrid and Debrid-Link, and ride out a busy service.',
       ),
       (
-        icon: Icons.high_quality_rounded,
-        title: 'Stream quality, everywhere',
-        body: 'The stream quality setting now picks the torrent release, the resolution on servers that offer several, and the video track in the player: the sharpest within your setting first.',
-      ),
-      (
         icon: Icons.speed_rounded,
         title: 'Faster starts',
         body: 'Episodes start sooner: playlists and the first segment load ahead, and the next episode’s streams are found before it’s due. Nyaa and debrid services are asked at once, so torrents are found faster too.',
@@ -103,7 +98,7 @@ const changelogGroups = <ChangelogGroup>[
     ],
   ),
   (
-    heading: 'Fixes',
+    heading: 'Performance, fixes & enhancements',
     entries: [
       (
         icon: Icons.arrow_back_rounded,
@@ -113,7 +108,7 @@ const changelogGroups = <ChangelogGroup>[
       (
         icon: Icons.build_rounded,
         title: 'And more',
-        body: 'Shows know their list status when reopened, See all scrolls on TV, and reloading the downloads waits for a save under way. On Windows, fullscreen covers the whole screen and the video no longer flashes black. The app is also faster throughout.',
+        body: 'The stream quality setting now applies across torrents, multi-resolution servers and mpv tracks. Shows know their list status when reopened, See all scrolls on TV, and reloading the downloads waits for a save under way. On Windows, fullscreen covers the whole screen and the video no longer flashes black. The app is also faster throughout.',
       ),
     ],
   ),
