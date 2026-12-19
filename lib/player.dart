@@ -27,6 +27,7 @@ import 'site_listing.dart';
 import 'sources.dart';
 import 'states.dart';
 import 'stream_address.dart';
+import 'torrent.dart' show PeerEngine;
 import 'tracker.dart';
 import 'tv.dart';
 import 'ui.dart';
@@ -147,6 +148,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
             ?.dub ??
         widget.dub,
     allowSubFallback: Settings.fallbackToSub,
+    preferOnline: Settings.preferOnline,
+    maxHeight: Settings.streamQuality,
     fetch: _source != null || _siteName != null
         ? (e) => _fetchEpisode(e, dub: widget.dub)
         : null,
@@ -155,9 +158,28 @@ class _PlayerScreenState extends State<PlayerScreen> {
         : null,
   )..skipped = _filler;
 
+  /// Prefetched streams for the upcoming episode so auto-next / Next starts without waiting on the site or trackers.
+  (num number, bool dub, Future<List<VideoStream>> streams)? _prefetched;
+
   Future<List<VideoStream>> _fetchEpisode(
     Episode episode, {
     required bool dub,
+  }) async {
+    if (_prefetched case (final n, final d, final streams)
+        when n == episode.number && d == dub) {
+      _prefetched = null;
+      try {
+        final found = await streams;
+        if (found.isNotEmpty) return found;
+      } catch (_) {}
+    }
+    return _fetchEpisodeUncached(episode, dub: dub, interactive: true);
+  }
+
+  Future<List<VideoStream>> _fetchEpisodeUncached(
+    Episode episode, {
+    required bool dub,
+    required bool interactive,
   }) async {
     final source = _source ?? await Sites.named(_sourceName);
     if (source == null) {
@@ -167,7 +189,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final listing = SiteListing(
       source,
       widget.media,
-      onChallenge: uiChallenge(context),
+      onChallenge: interactive ? uiChallenge(context) : null,
     );
     var target = episode;
     if (_source == null) {
@@ -179,6 +201,33 @@ class _PlayerScreenState extends State<PlayerScreen> {
           ));
     }
     return listing.streams(target, dub: dub);
+  }
+
+  void _maybePrefetchNext(Duration position, Duration duration) {
+    if (!session.hasNext ||
+        duration <= Duration.zero ||
+        (_source == null && _siteName == null)) {
+      return;
+    }
+    if (duration - position > const Duration(seconds: 90)) return;
+    final next = _episodes[session.nextIndex];
+    if (Downloads.instance.toPlay(widget.media, next.number, dub: widget.dub) !=
+        null) {
+      return;
+    }
+    if (_prefetched case (final n, final d, _)
+        when n == next.number && d == widget.dub) {
+      return;
+    }
+    late final Future<List<VideoStream>> future;
+    future = _fetchEpisodeUncached(next, dub: widget.dub, interactive: false)
+      ..then(
+        (_) {},
+        onError: (_) {
+          if (identical(_prefetched?.$3, future)) _prefetched = null;
+        },
+      );
+    _prefetched = (next.number, widget.dub, future);
   }
 
   int? _skipsRequested;
@@ -230,7 +279,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// Where a drag or held key is scrubbing to; only the timelines listen, so scrubbing doesn't rebuild the player.
   final _seekTarget = ValueNotifier<Duration?>(null);
   Duration? _startAt; // where the current server was asked to start
-  Timer? _hideTimer, _hintTimer, _progressTimer;
+  Timer? _hideTimer, _hintTimer, _progressTimer, _stallTimer;
+  int _stallRecoveries = 0;
+  Duration? _stallReloadAt;
+  Duration _lastProgressPos = Duration.zero;
   late final List<StreamSubscription> _subs;
   final _playFocus = FocusNode();
   // Out of traversal: it spans the screen, so the D-pad would otherwise land on it between buttons.
@@ -316,8 +368,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
         _refresh();
         _publish();
         _updatePip();
+        _armStallWatchdog();
       }),
-      player.stream.buffering.listen((_) => _refresh()),
+      player.stream.buffering.listen((_) {
+        _refresh();
+        _armStallWatchdog();
+      }),
       player.stream.tracks.listen((_) {
         _refresh();
         _updatePip(); // the picture's shape is known by now
@@ -343,7 +399,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
         }
       }),
       player.stream.completed.listen((done) {
-        if (done && session.advancesOnFinish && !_guest) {
+        if (!done) return;
+        // Unexpected EOF well before the end of a remote stream (e.g. Wi-Fi AP roam dropped the socket):
+        // reconnect at the current spot instead of stopping or skipping to the next episode.
+        final pos = player.state.position;
+        final dur = player.state.duration;
+        if (!session.fromDownload &&
+            current != null &&
+            dur > const Duration(seconds: 30) &&
+            pos > Duration.zero &&
+            pos < dur - const Duration(seconds: 15) &&
+            _stallRecoveries < 3) {
+          _recoverStall(pos, 'Connection lost · reconnecting');
+          return;
+        }
+        if (session.advancesOnFinish && !_guest) {
           _load(session.nextIndex);
         }
       }),
@@ -667,6 +737,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _hintTimer?.cancel();
     _progressTimer?.cancel();
     _timelineTimer?.cancel();
+    _stallTimer?.cancel();
     _seekHover.dispose();
     Pip.shown.removeListener(_pipChanged);
     Pip.onToggle = Pip.onClosed = null;
@@ -682,6 +753,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _party?.detach();
     _partySession?.leave().ignore();
     player.dispose();
+    PeerEngine.stopStream().ignore();
     if (Platform.isAndroid || Platform.isIOS) {
       ScreenBrightness().resetApplicationScreenBrightness();
     }
@@ -708,6 +780,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
       );
     }
     _saveHistory(); // where the outgoing episode stopped, before index moves on
+    _stallTimer?.cancel();
+    _stallRecoveries = 0;
+    _stallReloadAt = null;
     setState(() {
       session.start(i);
       error = null;
@@ -773,6 +848,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (at < 0) throw Exception('${picked.name} has no Episode $number');
       if (!mounted) return;
       _source = picked;
+      _prefetched = null;
       _streamed = number; // a download of it didn't do
       _siteName = picked.name;
       _episodes = episodes;
@@ -924,14 +1000,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
               : 'Adjust timing (${subtitleDelayLabel(delay)})…',
       },
       options.entries.where((e) => e.value == subtitle).firstOrNull?.key ??
-          'off',
+          (subtitle == 'Off' ? 'off' : null),
       (picked) async {
         switch (picked) {
           case _syncOption:
             _openSync();
           case Subtitle s:
-            if (await player.showSubtitleFile(s.label) && mounted) {
-              setState(() => subtitle = s.label);
+            if (await player.showSubtitleFile(s.label)) {
+              if (mounted) setState(() => subtitle = s.label);
+            } else if (mounted) {
+              _hint(
+                'Could not load ${s.label} subtitles',
+                icon: Icons.subtitles_off_outlined,
+              );
             }
           case SubtitleTrack t:
             await _setSubtitle(t, t.name);
@@ -1073,9 +1154,56 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
+  void _armStallWatchdog() {
+    _stallTimer?.cancel();
+    if (!mounted ||
+        error != null ||
+        current == null ||
+        session.fromDownload ||
+        !player.state.buffering ||
+        !player.state.playing ||
+        player.state.duration <= Duration.zero ||
+        _stallRecoveries >= 3) {
+      return;
+    }
+    final stuckAt = player.state.position;
+    _stallTimer = Timer(const Duration(seconds: 15), () {
+      if (!mounted ||
+          error != null ||
+          current == null ||
+          !player.state.buffering ||
+          !player.state.playing ||
+          player.state.position != stuckAt) {
+        return;
+      }
+      _recoverStall(stuckAt, 'Connection stalled · reconnecting');
+    });
+  }
+
+  void _recoverStall(Duration at, String message) {
+    _stallTimer?.cancel();
+    _stallRecoveries++;
+    _stallReloadAt = at;
+    dropIdleConnections();
+    if (current case final s?) HlsProxy.invalidateDeferred(s.url);
+    _saveHistory();
+    _hint(message, icon: Icons.refresh_rounded);
+    _play(current!, at: at);
+  }
+
   void _onPosition(Duration position) {
+    if (position != _lastProgressPos) {
+      _lastProgressPos = position;
+      _stallTimer?.cancel();
+      if (_stallReloadAt case final at?
+          when position >= at + const Duration(seconds: 10)) {
+        _stallRecoveries = 0;
+        _stallReloadAt = null;
+      }
+    }
     session.progressed(position);
     _checkWatched(position, player.state.duration);
+    _maybePrefetchNext(position, player.state.duration);
     // Off for a guest, whose host's skip arrives as a seek; the host's goes out to the room like a press.
     if ((_guest ? null : session.autoSkip(position)) case final skip?) {
       player.seek(skip.end);
@@ -1612,7 +1740,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
               ),
               IgnorePointer(
                 key: const ValueKey('progress-notice'),
-                child: _ProgressOverlay(note: _progressNote),
+                child: _ProgressOverlay(
+                  note: _progressNote,
+                  controls: controls,
+                ),
               ),
               // Keyed too (see there): the party's indicator comes and goes with the controls, and its chat with the party.
               if (_inParty && (!controls || locked)) _partyIndicator(),
@@ -3116,7 +3247,7 @@ class _Choice<T> {
   const _Choice(this.title, this.options, this.selected, this.pick);
   final String title;
   final Map<T, String> options;
-  final T selected;
+  final T? selected;
   final Future<void> Function(T) pick;
 }
 
@@ -3217,9 +3348,12 @@ typedef _ProgressNoticeData = ({String title, String subtitle, IconData icon});
 
 /// Edge-hugging side banner that slides in from the right edge when watch progress syncs.
 class _ProgressOverlay extends StatefulWidget {
-  const _ProgressOverlay({required this.note});
+  const _ProgressOverlay({required this.note, required this.controls});
 
   final ValueNotifier<_ProgressNoticeData?> note;
+
+  /// While the controls show, it sits below their top bar instead of over its buttons.
+  final bool controls;
 
   @override
   State<_ProgressOverlay> createState() => _ProgressOverlayState();
@@ -3294,6 +3428,7 @@ class _ProgressOverlayState extends State<_ProgressOverlay>
   Widget build(BuildContext context) {
     final data = widget.note.value ?? _last;
     if (data == null) return const SizedBox.shrink();
+    final scheme = Theme.of(context).colorScheme;
     // Hug the physical right edge on every platform while keeping text clear of phone notches / TV overscan.
     final rightInset = isTv ? tvMargin : MediaQuery.paddingOf(context).right;
 
@@ -3301,8 +3436,12 @@ class _ProgressOverlayState extends State<_ProgressOverlay>
       right: false,
       child: Align(
         alignment: Alignment.topRight,
-        child: Padding(
-          padding: EdgeInsets.only(top: isTv ? 24 : 16),
+        child: AnimatedPadding(
+          padding: EdgeInsets.only(
+            top: (isTv ? 24 : 16) + (widget.controls ? 64 : 0),
+          ),
+          duration: motionMs(context, 200),
+          curve: Curves.easeOutCubic,
           child: RepaintBoundary(
             child: ClipRect(
               child: SlideTransition(
@@ -3310,20 +3449,14 @@ class _ProgressOverlayState extends State<_ProgressOverlay>
                 child: FadeTransition(
                   opacity: _curved,
                   child: DecoratedBox(
-                    // Dark in every theme, matching the player's hint pill, flush with the right edge.
                     decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: .72),
+                      color: scheme.surfaceContainerHigh,
                       borderRadius: const BorderRadius.horizontal(
                         left: Radius.circular(radiusLarge),
                       ),
                     ),
                     child: Padding(
-                      padding: EdgeInsets.fromLTRB(
-                        16,
-                        10,
-                        20 + rightInset,
-                        10,
-                      ),
+                      padding: EdgeInsets.fromLTRB(16, 10, 20 + rightInset, 10),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
@@ -3332,7 +3465,7 @@ class _ProgressOverlayState extends State<_ProgressOverlay>
                             size: 20,
                             color: data.icon == Icons.check_circle_rounded
                                 ? scheme.primary
-                                : Colors.white70,
+                                : scheme.onSurfaceVariant,
                           ),
                           const SizedBox(width: 10),
                           Column(
@@ -3341,19 +3474,19 @@ class _ProgressOverlayState extends State<_ProgressOverlay>
                             children: [
                               Text(
                                 data.title,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 14,
                                   fontWeight: FontWeight.w600,
-                                  color: Colors.white,
+                                  color: scheme.onSurface,
                                   height: 1.2,
                                 ),
                               ),
                               const SizedBox(height: 2),
                               Text(
                                 data.subtitle,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 12,
-                                  color: Colors.white70,
+                                  color: scheme.onSurfaceVariant,
                                   height: 1.2,
                                 ),
                               ),

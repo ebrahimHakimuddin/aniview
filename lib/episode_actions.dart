@@ -91,10 +91,10 @@ class ShowEpisodes {
     ];
   }
 
-  /// What [action] is called for [e]: an episode played from the user's own file isn't a download to delete.
+  /// What [action] is called for [e]: a file of the user's left where it is (desktop) isn't deleted, as the delete dialog asks.
   String labelFor(EpisodeAction action, Episode e) =>
       action == EpisodeAction.deleteDownload &&
-          _downloads.entry(media, e.number, dub)?.ownFile == true
+          _downloads.entry(media, e.number, dub)?.file != null
       ? 'Stop using your file'
       : label(action);
 

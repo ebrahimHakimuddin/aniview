@@ -180,21 +180,27 @@ class MediaKitTrackLoader {
       }
       for (final Map track in subtitles) {
         if (generation != _generation) return;
-        await command([
-          'sub-add',
-          track['url'] as String,
-          'auto',
-          track['label'] as String,
-        ]);
+        try {
+          await command([
+            'sub-add',
+            track['url'] as String,
+            'auto',
+            track['label'] as String,
+          ]);
+        } catch (_) {
+          // One broken subtitle URL must not block the remaining tracks.
+        }
       }
       for (final (index, Map track) in audios.indexed) {
         if (generation != _generation) return;
-        await command([
-          'audio-add',
-          track['url'] as String,
-          index == 0 ? 'select' : 'auto',
-          track['label'] as String,
-        ]);
+        try {
+          await command([
+            'audio-add',
+            track['url'] as String,
+            index == 0 ? 'select' : 'auto',
+            track['label'] as String,
+          ]);
+        } catch (_) {}
       }
     } finally {
       await subscription.cancel();
@@ -296,6 +302,35 @@ class _MediaKitBackend extends PlayerBackend {
   /// apps. Only the files are listed.
   bool _hideEmbedded = false;
 
+  int _maxHeight = 0;
+  bool _exactHeight = false;
+  String? _appliedVideoTrack;
+
+  Future<void> _applyVideoQuality(
+    mk.Player mpv,
+    List<mk.VideoTrack> videoTracks,
+  ) async {
+    if (_maxHeight <= 0) {
+      if (_appliedVideoTrack != null) {
+        _appliedVideoTrack = null;
+        await mpv.setVideoTrack(mk.VideoTrack.auto());
+      }
+      return;
+    }
+    final tracks = [
+      for (final t in videoTracks)
+        if (t.h != null && t.h! > 0) t,
+    ]..sort((a, b) => b.h!.compareTo(a.h!));
+    if (tracks.length < 2) return;
+    final pick = _exactHeight
+        ? tracks.where((t) => t.h == _maxHeight).firstOrNull
+        : tracks.where((t) => t.h! <= _maxHeight).firstOrNull ?? tracks.last;
+    if (pick != null && pick.id != _appliedVideoTrack) {
+      _appliedVideoTrack = pick.id;
+      await mpv.setVideoTrack(pick);
+    }
+  }
+
   @override
   VideoController? video;
 
@@ -309,7 +344,23 @@ class _MediaKitBackend extends PlayerBackend {
           ? _AndroidMpv.video
           : const VideoControllerConfiguration(),
     );
-    if (Platform.isAndroid) await (_android = _AndroidMpv(mpv, video)).start();
+    if (Platform.isAndroid) {
+      await (_android = _AndroidMpv(mpv, video)).start();
+    } else if (mpv.platform case final mk.NativePlayer native) {
+      // Begin playback as soon as the first frames decode, keep a deep readahead buffer, and recover from Wi-Fi AP
+      // handoffs (half-open sockets) instead of hanging indefinitely.
+      for (final MapEntry(:key, :value) in const {
+        'cache': 'yes',
+        'cache-pause-initial': 'no',
+        'cache-secs': '120',
+        'demuxer-readahead-secs': '120',
+        'network-timeout': '10',
+        'stream-lavf-o':
+            'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5',
+      }.entries) {
+        await native.setProperty(key, value);
+      }
+    }
     final s = mpv.stream;
     // Each event key is read on its own, so the position event carries what it needs.
     void position(Duration _) => on({
@@ -332,8 +383,9 @@ class _MediaKitBackend extends PlayerBackend {
         on({'error': e});
       }),
       s.subtitle.listen((lines) => on({'cues': lines.join('\n').trim()})),
-      s.tracks.listen(
-        (t) => on({
+      s.tracks.listen((t) {
+        if (_maxHeight > 0) _applyVideoQuality(mpv, t.video).ignore();
+        on({
           'audios': [
             for (final t in t.audio)
               if (t.id != 'auto' && t.id != 'no')
@@ -346,8 +398,8 @@ class _MediaKitBackend extends PlayerBackend {
                   !(_hideEmbedded && t.codec == 'mov_text'))
                 {'id': t.id, 'title': t.title, 'language': t.language},
           ],
-        }),
-      ),
+        });
+      }),
       s.width.listen((_) => _size(mpv, on)),
       s.height.listen((_) => _size(mpv, on)),
     ];
@@ -369,6 +421,7 @@ class _MediaKitBackend extends PlayerBackend {
     final mpv = _mpv;
     switch (method) {
       case 'open':
+        _appliedVideoTrack = null;
         _hideEmbedded =
             (args['subtitles']! as List).isNotEmpty &&
             !(args['url']! as String).startsWith('http');
@@ -400,11 +453,21 @@ class _MediaKitBackend extends PlayerBackend {
       case 'volume':
         await mpv.setVolume((args['level']! as double) * 100);
       case 'subtitle':
-        await mpv.setSubtitleTrack(switch (args['track']) {
+        final track = switch (args['track']) {
           'off' => mk.SubtitleTrack.no(),
           'auto' => mk.SubtitleTrack.auto(),
-          final id => mpv.state.tracks.subtitle.firstWhere((t) => t.id == id),
-        });
+          final id => mpv.state.tracks.subtitle
+              .where((t) => t.id == id)
+              .firstOrNull,
+        };
+        if (track != null) await mpv.setSubtitleTrack(track);
+      case 'subtitleUrl':
+        await mpv.setSubtitleTrack(
+          mk.SubtitleTrack.uri(
+            args['url']! as String,
+            title: args['label'] as String?,
+          ),
+        );
       case 'subdelay':
         await (mpv.platform as mk.NativePlayer).setProperty(
           'sub-delay',
@@ -423,7 +486,11 @@ class _MediaKitBackend extends PlayerBackend {
             _ => null,
           },
         );
-      // 'quality': mpv takes the stream's own pick, there's no cap to set yet.
+      case 'quality':
+        _maxHeight = (args['height'] as int?) ?? 0;
+        _exactHeight = (args['exact'] as bool?) ?? false;
+        _appliedVideoTrack = null;
+        await _applyVideoQuality(mpv, mpv.state.tracks.video);
     }
   }
 
@@ -477,13 +544,18 @@ class _AndroidMpv {
   /// software if it fails.
   static const video = VideoControllerConfiguration(hwdec: 'mediacodec-copy');
 
-  /// Up to two minutes ahead, as Media3 buffers (ExoPlayers.kt), bounded for a phone's memory.
+  /// Up to two minutes ahead, as Media3 buffers (ExoPlayers.kt), bounded for a phone's memory, with network
+  /// timeout and automatic reconnect across Wi-Fi AP roams.
   static const buffer = {
     'cache': 'yes',
+    'cache-pause-initial': 'no',
     'cache-secs': '120',
     'demuxer-readahead-secs': '120',
     'demuxer-max-bytes': '${100 << 20}',
     'demuxer-max-back-bytes': '${25 << 20}',
+    'network-timeout': '10',
+    'stream-lavf-o':
+        'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5',
   };
 
   static const _session = MethodChannel('aniview/mpv');
@@ -737,6 +809,10 @@ class ExoPlayer {
     await _backend.call(method, args);
   }
 
+  /// Sidecar subtitle URLs from the latest [open], by label, so [showSubtitleFile] can load one on demand on mpv
+  /// if it wasn't attached during initial open.
+  Map<String, String> _subtitleUrls = const {};
+
   /// Plays [url] from [start]: a local file path, or a URL fetched with [headers]. [hls] says it's a playlist
   /// when the URL doesn't. [subtitles] and [audios] (audio that comes as files of its own) load alongside, offered
   /// as tracks.
@@ -749,6 +825,7 @@ class ExoPlayer {
     List<SubtitleFile> audios = const [],
   }) {
     _toldBuffering = null;
+    _subtitleUrls = {for (final s in subtitles) s.label: s.url};
     state
       ..position = start ?? Duration.zero
       ..duration = Duration.zero
@@ -834,18 +911,35 @@ class ExoPlayer {
   }
 
   /// Shows the subtitle file loaded with the stream (see [open]) as [label], once its track shows up; false when
-  /// it doesn't.
+  /// it doesn't. On media_kit, loads the sidecar URL directly on demand if it wasn't attached during open.
   Future<bool> showSubtitleFile(String label) async {
-    bool isIt(SubtitleTrack t) => t.title == label;
-    final track =
-        state.subtitles.where(isIt).firstOrNull ??
-        await stream.tracks
-            .map((tracks) => tracks.where(isIt).firstOrNull)
-            .firstWhere((t) => t != null)
-            .timeout(const Duration(seconds: 15), onTimeout: () => null);
-    if (track == null || _disposed) return false;
-    await setSubtitleTrack(track);
-    return true;
+    bool isIt(SubtitleTrack t) => t.title == label || t.name == label;
+    final direct = state.subtitles.where(isIt).firstOrNull;
+    if (direct != null) {
+      await setSubtitleTrack(direct);
+      return true;
+    }
+    final fallbackUrl =
+        _backend.kind == VideoBackend.mediaKit ? _subtitleUrls[label] : null;
+    final waitFor = fallbackUrl != null
+        ? const Duration(seconds: 3)
+        : const Duration(seconds: 15);
+    final track = await stream.tracks
+        .map((tracks) => tracks.where(isIt).firstOrNull)
+        .firstWhere((t) => t != null)
+        .timeout(waitFor, onTimeout: () => null);
+    if (_disposed) return false;
+    if (track != null) {
+      await setSubtitleTrack(track);
+      return true;
+    }
+    if (fallbackUrl != null) {
+      try {
+        await _call('subtitleUrl', {'url': fallbackUrl, 'label': label});
+        return !_disposed;
+      } catch (_) {}
+    }
+    return false;
   }
 
   /// Stops and unloads the video, so nothing more is reported until the next [open].

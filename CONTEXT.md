@@ -60,9 +60,11 @@ the downloads but never fetched nor deleted (its **source** is "Your files"). Li
 phones and the sandboxed Mac app copy it in. On desktop, opening a show's page also finds its episodes among files put in
 the download folder, by name (`findOwnFiles`). Its audio isn't known, so it plays as either.
 
-**Torrents** (`lib/torrent.dart`, `TorrentSource`): releases found on Nyaa and SeaDex, played through the first **debrid
-service** (`Debrid`, one per `DebridService` key saved in Settings) that has them **cached**, else peer to peer on desktop
-(`PeerEngine`, rqbit). TorBox and Premiumize say up front what they have cached; the others only once one is tried.
+**Torrents** (`lib/torrent.dart`, `lib/torrent_engine.dart`, `TorrentSource`): releases found on Nyaa and SeaDex, played
+through the first **debrid service** (`Debrid`, one per `DebridService` key saved in Settings) that has them **cached**,
+else peer to peer on all platforms (`PeerEngine`: rqbit on desktop when bundled, and the in-process pure-Dart
+`BuiltInTorrentEngine` on Android, iOS, and as a desktop fallback). TorBox and Premiumize say up front what they have
+cached; the others only once one is tried.
 
 **Picture in picture** (`lib/pip.dart`, `Pip`): the open player in a small window over everything, off until switched on.
 Android's is the system's (`PictureInPicture.kt`); desktop shrinks the app's own window. The video is never rebuilt for it.

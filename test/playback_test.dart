@@ -459,4 +459,64 @@ void main() {
     expect(session(dub: false).subtitleFor(withCc).off, isFalse);
     expect(session(dub: false).subtitleFor(withCc).track?.label, 'English');
   });
+
+  test('preferOnline streams from site when reachable, else falls back to download', () async {
+    const local = VideoStream('Downloaded', '/local/ep1.mp4', {});
+    const remote = VideoStream('HD-1', 'https://cdn.test/ep1.m3u8', {});
+
+    // Default (preferOnline: false): local file plays without calling fetch.
+    var fetched = false;
+    final localFirst = PlaybackSession(
+      const [Episode(1, ref: '1')],
+      0,
+      downloaded: (_) => local,
+      fetch: (_) async {
+        fetched = true;
+        return [remote];
+      },
+    );
+    await localFirst.open(0, at: Duration.zero);
+    expect(localFirst.fromDownload, isTrue);
+    expect(localFirst.streams, [local]);
+    expect(fetched, isFalse);
+
+    // preferOnline: true -> streams online when reachable.
+    final onlineFirst = PlaybackSession(
+      const [Episode(1, ref: '1')],
+      0,
+      preferOnline: true,
+      downloaded: (_) => local,
+      fetch: (_) async => [remote],
+    );
+    await onlineFirst.open(0, at: Duration.zero);
+    expect(onlineFirst.fromDownload, isFalse);
+    expect(onlineFirst.streams, [remote]);
+
+    // preferOnline: true -> falls back to local download if online fetch fails.
+    final offlineFallback = PlaybackSession(
+      const [Episode(1, ref: '1')],
+      0,
+      preferOnline: true,
+      downloaded: (_) => local,
+      fetch: (_) async => throw Exception('offline'),
+    );
+    await offlineFallback.open(0, at: Duration.zero);
+    expect(offlineFallback.fromDownload, isTrue);
+    expect(offlineFallback.streams, [local]);
+  });
+
+  test('PlaybackSession.orderByQuality picks sharpest stream within maxHeight', () async {
+    const s1080 = VideoStream('SEV 1080p', 'https://example/1080.m3u8', {});
+    const s720 = VideoStream('SEV 720p', 'https://example/720.m3u8', {});
+    const s480 = VideoStream('SEV 480p', 'https://example/480.m3u8', {});
+    final session = PlaybackSession(
+      const [Episode(1, ref: '1')],
+      0,
+      maxHeight: 720,
+      downloaded: (_) => null,
+      fetch: (_) async => const [s1080, s480, s720],
+    );
+    await session.open(0, at: Duration.zero);
+    expect(session.streams, [s720, s480, s1080]);
+  });
 }

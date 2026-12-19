@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:aniview/settings.dart';
 import 'package:aniview/sources.dart';
 import 'package:aniview/torrent.dart';
+import 'package:aniview/torrent_engine.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -26,6 +27,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     await Settings.load();
     debridWait = Duration.zero;
+    PeerEngine.builtInEnabled = false;
   });
 
   test('release and file names say which episodes they hold', () {
@@ -529,7 +531,7 @@ void main() {
     );
     expect(asked[1], '/torrents/aaa/delete');
     asked.clear();
-    // The next episode, out of the batch already playing.
+    // The next episode, out of the batch already playing: switches file directly without re-resolving metadata.
     expect(
       await TorrentSource.play(
         const Release('[H] Show (01-02)', 'bbb'),
@@ -537,7 +539,7 @@ void main() {
       ),
       'http://rqbit.test/torrents/2/stream/0',
     );
-    expect(asked.last, '/torrents/2/update_only_files');
+    expect(asked, ['/torrents/2/update_only_files']);
     expect(chosen['bbb'], [0]);
   });
 
@@ -749,4 +751,245 @@ void main() {
       ]);
     },
   );
+
+  test(
+    'TorrentSource caches SeaDex, show-wide Nyaa, and seeder pages across episodes',
+    () async {
+      final net = FakeNet({
+        'seadex.moe': jsonEncode({
+          'items': [
+            {
+              'expand': {
+                'trs': [
+                  {
+                    'tracker': 'Nyaa',
+                    'infoHash': 'a' * 40,
+                    'releaseGroup': 'Best',
+                    'isBest': true,
+                    'url': 'https://nyaa.si/view/99',
+                    'files': [
+                      {'name': 'Show - 01 (1080p).mkv'},
+                      {'name': 'Show - 02 (1080p).mkv'},
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        'nyaa.si/view/99':
+            '<div class="col-md-1">Seeders:</div><div><span>15</span></div>',
+        'seeders': rss([('[Batch] Show (01-12) (1080p)', 'b' * 40, 50)]),
+      });
+      httpClient = MockClient((_) async => http.Response('{}', 404));
+      Settings.setDebridKey(DebridService.realDebrid, 'key');
+      final source = TorrentSource(net: net);
+      final media = {
+        'id': 42,
+        'title': {'romaji': 'Show'},
+      };
+      await source.streams(media, const Episode(1, ref: 1), dub: false);
+      await source.streams(media, const Episode(2, ref: 2), dub: false);
+      expect(net.requests.where((u) => u.contains('seadex.moe')), hasLength(1));
+      expect(net.requests.where((u) => u.contains('seeders')), hasLength(1));
+      expect(net.requests.where((u) => u.contains('/view/99')), hasLength(1));
+    },
+  );
+
+  test(
+    'debrid services known not to have a hash cached are skipped on play',
+    () async {
+      Settings.setDebridKey(DebridService.torbox, 'tb-key');
+      Settings.setDebridKey(DebridService.realDebrid, 'rd-key');
+      final hosts = <String>[];
+      httpClient = MockClient((request) async {
+        hosts.add('${request.url.host}${request.url.path}');
+        if (request.url.path.endsWith('checkcached')) {
+          return http.Response(jsonEncode({'success': true, 'data': []}), 200);
+        }
+        if (request.url.path.endsWith('addMagnet')) {
+          return http.Response('{"id":"T"}', 201);
+        }
+        if (request.url.path.contains('torrents/info')) {
+          return http.Response(
+            jsonEncode({
+              'status': 'downloaded',
+              'files': [
+                {'id': 1, 'path': '/Show - 01.mkv'},
+              ],
+              'links': ['https://real-debrid.com/d/X'],
+            }),
+            200,
+          );
+        }
+        if (request.url.path.endsWith('unrestrict/link')) {
+          return http.Response('{"download":"https://dl.rd/x.mkv"}', 200);
+        }
+        return http.Response('', 204);
+      });
+      final streams = await TorrentSource(
+        net: FakeNet({
+          'q=Show': rss([('[A] Show - 01 (1080p)', 'aaa', 50)]),
+        }),
+      ).streams(
+        {
+          'title': {'romaji': 'Show'},
+        },
+        const Episode(1, ref: 1),
+        dub: false,
+      );
+      hosts.clear();
+      final location = await HttpOverrides.runWithHttpOverrides(() async {
+        final client = HttpClient();
+        try {
+          final req = await client.getUrl(Uri.parse(streams.first.url))
+            ..followRedirects = false;
+          final res = await req.close();
+          await res.drain<void>();
+          return res.headers.value('location');
+        } finally {
+          client.close();
+        }
+      }, _DirectHttpOverrides());
+      expect(location, 'https://dl.rd/x.mkv');
+      expect(hosts.where((h) => h.contains('torbox')), isEmpty);
+    },
+  );
+
+  test('TorBox and Premiumize reuse cached batch file lists across episodes', () async {
+    final torboxPaths = <String>[];
+    httpClient = MockClient((request) async {
+      torboxPaths.add(request.url.path);
+      final data = switch (request.url.path) {
+        final p when p.endsWith('createtorrent') => {'torrent_id': 7},
+        final p when p.endsWith('mylist') => {
+          'files': [
+            {'id': 0, 'short_name': 'Show - 01.mkv'},
+            {'id': 1, 'short_name': 'Show - 02.mkv'},
+          ],
+        },
+        final p when p.endsWith('requestdl') =>
+          'https://cdn.torbox/${request.url.queryParameters['file_id']}',
+        _ => null,
+      };
+      return http.Response(jsonEncode({'success': true, 'data': data}), 200);
+    });
+    final tb = TorBox('key');
+    const batch = Release('[G] Show (01-02) [Batch]', 'batchhash');
+    expect(await tb.link(batch, (n) => episodesIn(n).from == 1), 'https://cdn.torbox/0');
+    torboxPaths.clear();
+    expect(await tb.link(batch, (n) => episodesIn(n).from == 2), 'https://cdn.torbox/1');
+    expect(torboxPaths, ['/v1/api/torrents/requestdl']);
+
+    var pmCalls = 0;
+    httpClient = MockClient((request) async {
+      pmCalls++;
+      return http.Response(
+        jsonEncode({
+          'status': 'success',
+          'content': [
+            {'path': 'Show/Show - 01.mkv', 'link': 'https://pm/1'},
+            {'path': 'Show/Show - 02.mkv', 'link': 'https://pm/2'},
+          ],
+        }),
+        200,
+      );
+    });
+    final pm = Premiumize('key');
+    expect(await pm.link(batch, (n) => episodesIn(n).from == 1), 'https://pm/1');
+    expect(await pm.link(batch, (n) => episodesIn(n).from == 2), 'https://pm/2');
+    expect(pmCalls, 1);
+  });
+
+  test('rqbit uses .torrent fast path to skip list_only metadata fetch', () async {
+    final program = File(
+      '${(await Directory.systemTemp.createTemp()).path}/rqbit',
+    )..createSync();
+    addTearDown(() async {
+      PeerEngine.api = null;
+      await program.parent.delete(recursive: true);
+    });
+    PeerEngine.program = program.path;
+    PeerEngine.api = Future.value('http://rqbit.test');
+    final infoBytes = bencodeEncode({
+      'name': 'Batch',
+      'piece length': 16384,
+      'pieces': Uint8List(20),
+      'files': [
+        {
+          'length': 100,
+          'path': ['Show - 01.mkv'],
+        },
+        {
+          'length': 100,
+          'path': ['Show - 02.mkv'],
+        },
+      ],
+    });
+    final hash = bytesToHex(sha1Bytes(infoBytes));
+    final torrentBytes = bencodeEncode({
+      'announce': 'http://tracker.test/announce',
+      'info': bencodeDecode(infoBytes) as Object,
+    });
+
+    final rqbitPaths = <String>[];
+    String? postContentType;
+    httpClient = MockClient((request) async {
+      if (request.url.toString() == 'https://nyaa.si/download/123.torrent') {
+        return http.Response.bytes(torrentBytes, 200);
+      }
+      rqbitPaths.add(
+        request.url.hasQuery
+            ? '${request.url.path}?${request.url.query}'
+            : request.url.path,
+      );
+      if (request.url.path == '/torrents') {
+        postContentType = request.headers['content-type'];
+        return http.Response(
+          jsonEncode({
+            'id': 9,
+            'details': {
+              'files': [
+                {'name': 'Show - 01.mkv', 'included': false},
+                {'name': 'Show - 02.mkv', 'included': true},
+              ],
+            },
+          }),
+          200,
+        );
+      }
+      return http.Response('{}', 200);
+    });
+
+    final url = await PeerEngine.stream(
+      Release(
+        '[G] Show (01-02)',
+        hash,
+        torrentUrl: 'https://nyaa.si/download/123.torrent',
+      ),
+      (name) => episodesIn(name).from == 2,
+    );
+    expect(url, 'http://rqbit.test/torrents/9/stream/1');
+    expect(rqbitPaths, isNot(contains('/torrents?list_only=true')));
+    expect(rqbitPaths, contains('/torrents?overwrite=true&only_files=1'));
+    expect(postContentType, startsWith('application/octet-stream'));
+  });
+
+  test('rankReleases respects maxHeight quality cap when set', () {
+    final releases = [
+      const Release('[SubsPlease] Show - 01 (1080p)', 'a', seeders: 200, trusted: true),
+      const Release('[SubsPlease] Show - 01 (720p)', 'b', seeders: 40, trusted: true),
+      const Release('[SubsPlease] Show - 01 (480p)', 'c', seeders: 10, trusted: true),
+    ];
+    expect(
+      rankReleases(releases, const {}, maxHeight: 720).map((r) => r.hash),
+      ['b', 'c', 'a'],
+    );
+    expect(
+      rankReleases(releases, const {}, maxHeight: 0).map((r) => r.hash),
+      ['a', 'b', 'c'],
+    );
+  });
 }
+
+class _DirectHttpOverrides extends HttpOverrides {}

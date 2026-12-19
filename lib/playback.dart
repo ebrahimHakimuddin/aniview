@@ -49,6 +49,8 @@ class PlaybackSession {
     this.fetch,
     this.fetchSub,
     this.allowSubFallback = false,
+    this.preferOnline = false,
+    this.maxHeight = 0,
     this.downloadedDub,
     VideoStream? Function(Episode)? downloaded,
   }) : downloaded =
@@ -63,6 +65,8 @@ class PlaybackSession {
   final Map media;
   final bool dub;
   final bool allowSubFallback;
+  final bool preferOnline;
+  final int maxHeight;
   final Future<List<VideoStream>> Function(Episode)? fetchSub;
   final bool Function(Episode)? downloadedDub;
   late bool playingDub = dub;
@@ -132,26 +136,41 @@ class PlaybackSession {
     start(i);
     final generation = _openGeneration;
     final target = episode;
-    final from = at ?? await WatchHistory.resumePoint(media, target.number);
-    if (generation != _openGeneration) return null;
+    final resumeFuture = at != null
+        ? Future<Duration?>.value(at)
+        : WatchHistory.resumePoint(media, target.number);
     final download = downloaded(target);
     List<VideoStream> found;
     var loadedDub = dub;
-    if (download != null) {
+    var usedDownload = false;
+    if (download != null && (!preferOnline || fetch == null)) {
       found = [download];
       loadedDub = downloadedDub?.call(target) ?? dub;
+      usedDownload = true;
     } else if (fetch case final fetch?) {
-      found = await fetch(target);
+      try {
+        found = await fetch(target);
+        if (generation != _openGeneration) return null;
+        if (found.isEmpty && dub && allowSubFallback && fetchSub != null) {
+          found = await fetchSub!(target);
+          loadedDub = false;
+        }
+      } catch (_) {
+        if (download == null) rethrow;
+        found = const [];
+      }
       if (generation != _openGeneration) return null;
-      if (found.isEmpty && dub && allowSubFallback && fetchSub != null) {
-        found = await fetchSub!(target);
-        loadedDub = false;
+      if (found.isEmpty && download != null) {
+        found = [download];
+        loadedDub = downloadedDub?.call(target) ?? dub;
+        usedDownload = true;
       }
     } else {
       throw Exception(
         "Episode ${epNumber(target.number)} isn't downloaded and $site can't be reached",
       );
     }
+    final from = await resumeFuture;
     if (generation != _openGeneration) return null;
     if (found.isEmpty) {
       throw Exception(
@@ -159,9 +178,42 @@ class PlaybackSession {
       );
     }
     playingDub = loadedDub;
-    streams = found;
-    fromDownload = download != null;
+    streams = usedDownload ? found : orderByQuality(found, maxHeight);
+    fromDownload = usedDownload;
     return (at: from);
+  }
+
+  static final _labelHeight = RegExp(r'\b(\d{3,4})p\b', caseSensitive: false);
+
+  /// Reorders [streams] so multi-resolution servers (e.g. "SEV 1080p", "SEV 720p") start with the sharpest variant
+  /// within [maxHeight] (0 = unchanged), keeping every other server available for fallback or manual switching.
+  static List<VideoStream> orderByQuality(
+    List<VideoStream> streams,
+    int maxHeight,
+  ) {
+    if (maxHeight <= 0 || streams.length < 2) return streams;
+    final heights = [
+      for (final s in streams)
+        int.tryParse(_labelHeight.firstMatch(s.label)?[1] ?? ''),
+    ];
+    if (heights.whereType<int>().length < 2) return streams;
+    final indexed = [for (var i = 0; i < streams.length; i++) (i, heights[i])];
+    indexed.sort((a, b) {
+      int tier(int? h) => h == null
+          ? 0
+          : h <= maxHeight
+          ? 2
+          : 1;
+      final t = tier(b.$2) - tier(a.$2);
+      if (t != 0) return t;
+      if (a.$2 != null && b.$2 != null) {
+        // Within cap: sharpest first. Above cap: closest (smallest) first.
+        final diff = a.$2! <= maxHeight ? b.$2! - a.$2! : a.$2! - b.$2!;
+        if (diff != 0) return diff;
+      }
+      return a.$1 - b.$1;
+    });
+    return [for (final (i, _) in indexed) streams[i]];
   }
 
   /// Whether a player error means [current] failed to load (nothing to play yet: [duration] still zero), rather

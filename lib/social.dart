@@ -109,30 +109,33 @@ Future<void> _noDiscussionYet(
                 () => _startDiscussion(context, media, episode),
               ),
             ),
-          ListTile(
-            leading: const Icon(Icons.open_in_new_rounded),
-            title: const Text('Open on AniList'),
-            subtitle: out && !Tracker.anilistSignedIn
-                ? const Text(
-                    'Sign in with AniList in Settings to start one here',
-                  )
-                : null,
-            onTap: () => Navigator.pop(
-              sheet,
-              () => openLink(context, anilistPage(media, 'social')),
-            ),
-          ),
-          ListTile(
-            leading: const Icon(Icons.travel_explore_rounded),
-            title: const Text('Look on r/anime'),
-            onTap: () => Navigator.pop(
-              sheet,
-              () => openLink(
-                context,
-                '${Uri.https('www.reddit.com', '/r/anime/search', {'q': '${media['title']?['romaji'] ?? title} episode ${epNumber(episode)} discussion', 'restrict_sr': '1', 'sort': 'new'})}',
+          // A TV has no browser to open them in.
+          if (!remoteOnly) ...[
+            ListTile(
+              leading: const Icon(Icons.open_in_new_rounded),
+              title: const Text('Open on AniList'),
+              subtitle: out && !Tracker.anilistSignedIn
+                  ? const Text(
+                      'Sign in with AniList in Settings to start one here',
+                    )
+                  : null,
+              onTap: () => Navigator.pop(
+                sheet,
+                () => openLink(context, anilistPage(media, 'social')),
               ),
             ),
-          ),
+            ListTile(
+              leading: const Icon(Icons.travel_explore_rounded),
+              title: const Text('Look on r/anime'),
+              onTap: () => Navigator.pop(
+                sheet,
+                () => openLink(
+                  context,
+                  '${Uri.https('www.reddit.com', '/r/anime/search', {'q': '${media['title']?['romaji'] ?? title} episode ${epNumber(episode)} discussion', 'restrict_sr': '1', 'sort': 'new'})}',
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 8),
         ],
       ),
@@ -222,7 +225,12 @@ class _StartDiscussionState extends State<_StartDiscussion> {
       ),
       FilledButton(
         onPressed: sending || input.text.trim().isEmpty ? null : _post,
-        child: Text(sending ? 'Posting…' : 'Post'),
+        child: sending
+            ? const SizedBox.square(
+                dimension: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Text('Post'),
       ),
     ],
   );

@@ -8,6 +8,7 @@ import 'package:pointycastle/export.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'cloudflare.dart';
+import 'hls_proxy.dart';
 import 'jellyfin.dart';
 import 'metadata.dart';
 import 'net.dart';
@@ -327,8 +328,10 @@ Future<List<VideoStream>> megaplay(
   final headers = {'Referer': '${uri.origin}/', 'User-Agent': userAgent};
   // Some of megaplay's CDN hosts answer 403 to anything but its own player (and which one a server gets
   // rotates), while the player only tries the first stream, so drop the ones that don't load.
+  // Keep the playlist we just fetched so HlsProxy doesn't make a second round-trip for it.
   try {
-    await net.text(file, headers: headers);
+    final playlist = await net.bytes(file, headers: headers);
+    HlsProxy.primeMaster(file, playlist);
   } on HttpException {
     return [];
   }
@@ -418,6 +421,7 @@ class KickAssAnime extends Source {
   KickAssAnime(super.name, super.base, {this.net = const HttpNet()});
 
   final Net net;
+  final _episodeCache = <String, List<Episode>>{};
   Map<String, String> get _headers => {
     'Referer': '$base/',
     'User-Agent': userAgent,
@@ -459,6 +463,8 @@ class KickAssAnime extends Source {
   }
 
   Future<List<Episode>> _episodes(String id, String language) async {
+    final cacheKey = '$id:$language';
+    if (_episodeCache[cacheKey] case final cached?) return cached;
     Future<Map> page(int number) async => jsonDecode(
       await net.text(
         '$base/api/show/$id/episodes?lang=$language&page=$number',
@@ -474,7 +480,7 @@ class KickAssAnime extends Source {
       ...?first['result'],
       for (final result in others) ...result,
     ];
-    return [
+    return _episodeCache[cacheKey] = [
       for (final row in rows)
         Episode(
           row['episode_number'],
@@ -869,6 +875,7 @@ class AnimeStream extends Source {
     var uri = Uri.parse(playlist);
     for (var depth = 0; depth < 4; depth++) {
       final body = await net.text('$uri', headers: headers);
+      HlsProxy.primeMaster('$uri', Uint8List.fromList(utf8.encode(body)));
       final key = RegExp(r'#EXT-X-KEY:.*URI="([^"]+)"').firstMatch(body);
       if (key != null) {
         final keyUri = uri.resolve(key[1]!);

@@ -1,12 +1,17 @@
 import 'package:aniview/exo.dart';
+import 'package:aniview/platform.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Answers commands like the Android side would: [opened] says what the stream reports once it loads.
 class _Backend extends PlayerBackend {
-  _Backend(this.opened);
+  _Backend(this.opened, {this.overrideKind});
   final Map Function(Map<String, Object?> args) opened;
+  final VideoBackend? overrideKind;
   late void Function(Map event) emit;
   final calls = <String>[];
+
+  @override
+  VideoBackend get kind => overrideKind ?? super.kind;
 
   @override
   Future<void> start(void Function(Map event) on) async => emit = on;
@@ -16,6 +21,7 @@ class _Backend extends PlayerBackend {
     calls.add(switch (method) {
       'seek' => 'seek ${args['ms']}',
       'subtitle' || 'audio' => '$method ${args['track']}',
+      'subtitleUrl' => 'subtitleUrl ${args['label']} ${args['url']}',
       _ => method,
     });
     // Loads a moment after open() returns, as a real stream does.
@@ -151,5 +157,22 @@ void main() {
     expect(MpvOwner.release(a), isFalse);
     expect(MpvOwner.release(b), isTrue);
     expect(MpvOwner.release(b), isFalse);
+  });
+
+  test('showSubtitleFile falls back to loading sidecar URL on demand on media_kit', () async {
+    final backend = _Backend(
+      (_) => {'position': 0, 'buffer': 0, 'duration': 1440000, 'tracks': []},
+      overrideKind: VideoBackend.mediaKit,
+    );
+    final player = ExoPlayer(backend);
+    await player.open(
+      'https://video.test/index.m3u8',
+      subtitles: [(url: 'http://127.0.0.1:9/en.vtt', label: 'English')],
+    );
+    expect(await player.showSubtitleFile('English'), isTrue);
+    expect(
+      backend.calls,
+      contains('subtitleUrl English http://127.0.0.1:9/en.vtt'),
+    );
   });
 }

@@ -60,4 +60,26 @@ void main() {
     );
     expect(commands.map((c) => c.first), ['sub-add', 'audio-add']);
   });
+
+  test('one failing subtitle track does not block remaining tracks', () async {
+    final loader = MediaKitTrackLoader();
+    final duration = StreamController<Duration>.broadcast(sync: true);
+    addTearDown(duration.close);
+    final commands = <List<String>>[];
+    await loader.open(
+      openMedia: () async => duration.add(const Duration(seconds: 10)),
+      durations: duration.stream,
+      duration: () => const Duration(seconds: 10),
+      command: (c) async {
+        commands.add(c);
+        if (c[1] == 'bad.vtt') throw StateError('failed');
+      },
+      subtitles: [
+        {'url': 'bad.vtt', 'label': 'Bad'},
+        {'url': 'good.vtt', 'label': 'English'},
+      ],
+      audios: const [],
+    );
+    expect(commands.map((c) => c[1]), ['bad.vtt', 'good.vtt']);
+  });
 }

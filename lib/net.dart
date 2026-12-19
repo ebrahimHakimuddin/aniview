@@ -96,7 +96,7 @@ class HttpNet implements Net {
 
   @override
   Future<String> text(String url, {Map<String, String>? headers}) async =>
-      (await _get(url, headers)).body;
+      utf8.decode((await _get(url, headers)).bodyBytes, allowMalformed: true);
 
   @override
   Future<Uint8List> bytes(String url, {Map<String, String>? headers}) async =>
@@ -240,6 +240,9 @@ Future<(int, Map<String, String>, Uint8List)> h2Get(
   return (status, response, bytes.takeBytes());
 }
 
+/// Closes all idle pooled HTTP/2 connections (e.g. after a Wi-Fi AP roam leaves old sockets half-open).
+void dropIdleConnections() => _H2Connection.dropAll();
+
 /// [h2Get] with the body as it arrives. The body has to be listened to (cancelling is enough), or its connection
 /// stays open.
 Future<(int, Map<String, String>, Stream<List<int>>)> h2Stream(
@@ -323,6 +326,16 @@ class _H2Connection {
     }
     _idle.remove(host);
     return null;
+  }
+
+  /// Closes all idle connections across all hosts (e.g. after a network handoff).
+  static void dropAll() {
+    for (final list in _idle.values) {
+      for (final connection in list) {
+        connection._close();
+      }
+    }
+    _idle.clear();
   }
 
   /// Closes the ones waiting for a request to [host].

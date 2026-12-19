@@ -281,6 +281,10 @@ class Settings {
   static bool get fallbackToSub => _prefs.getBool('fallback_to_sub') ?? false;
   static set fallbackToSub(bool v) => _prefs.setBool('fallback_to_sub', v);
 
+  /// When true, stream from the site while online instead of playing local downloads first.
+  static bool get preferOnline => _prefs.getBool('prefer_online') ?? false;
+  static set preferOnline(bool v) => _prefs.setBool('prefer_online', v);
+
   static bool get groupSeasons => _prefs.getBool('group_seasons') ?? false;
   static set groupSeasons(bool v) => _prefs.setBool('group_seasons', v);
 
