@@ -318,12 +318,16 @@ class _MediaKitBackend extends PlayerBackend {
     if (Platform.isAndroid) {
       await (_android = _AndroidMpv(mpv, video)).start();
     } else if (mpv.platform case final mk.NativePlayer native) {
-      // Begin playback as soon as the first frames decode, and keep a deep readahead buffer.
+      // Begin playback as soon as the first frames decode, keep a deep readahead buffer, and recover from Wi-Fi AP
+      // handoffs (half-open sockets) instead of hanging indefinitely.
       for (final MapEntry(:key, :value) in const {
         'cache': 'yes',
         'cache-pause-initial': 'no',
         'cache-secs': '120',
         'demuxer-readahead-secs': '120',
+        'network-timeout': '10',
+        'stream-lavf-o':
+            'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5',
       }.entries) {
         await native.setProperty(key, value);
       }
@@ -505,7 +509,8 @@ class _AndroidMpv {
   /// software if it fails.
   static const video = VideoControllerConfiguration(hwdec: 'mediacodec-copy');
 
-  /// Up to two minutes ahead, as Media3 buffers (ExoPlayers.kt), bounded for a phone's memory.
+  /// Up to two minutes ahead, as Media3 buffers (ExoPlayers.kt), bounded for a phone's memory, with network
+  /// timeout and automatic reconnect across Wi-Fi AP roams.
   static const buffer = {
     'cache': 'yes',
     'cache-pause-initial': 'no',
@@ -513,6 +518,9 @@ class _AndroidMpv {
     'demuxer-readahead-secs': '120',
     'demuxer-max-bytes': '${100 << 20}',
     'demuxer-max-back-bytes': '${25 << 20}',
+    'network-timeout': '10',
+    'stream-lavf-o':
+        'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5',
   };
 
   static const _session = MethodChannel('aniview/mpv');

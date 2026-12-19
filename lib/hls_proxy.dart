@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:http/http.dart' as http;
+
 import 'downloads.dart' show bestVariant;
 import 'sources.dart';
 import 'platform.dart';
@@ -16,7 +18,7 @@ class HlsProxy {
   /// What each address given out is fetched with, and the resolvers of [deferred] ones. Only the latest used are
   /// kept ([_Kept]); one in use is asked for all along, so it stays.
   static final _routes = _Kept<_Route>();
-  static final _deferred = _Kept<Future<String> Function()>();
+  static final _deferred = _Kept<(Future<String> Function() resolve, void Function() reset)>();
 
   // One per download folder played through the relay, however often, so these stay small.
   static final _dirs = <String>[];
@@ -187,19 +189,56 @@ class HlsProxy {
     final port = (await _server).port;
     Future<String>? once;
     final age = Stopwatch();
-    final id = _deferred.add(() {
-      if (age.elapsed > const Duration(hours: 1)) once = null;
-      if (once == null) {
-        age
-          ..reset()
-          ..start();
-      }
-      return once ??= resolve()..then((_) {}, onError: (_) => once = null);
-    });
+    final id = _deferred.add((
+      () {
+        if (age.elapsed > const Duration(hours: 1)) once = null;
+        if (once == null) {
+          age
+            ..reset()
+            ..start();
+        }
+        return once ??= resolve()..then((_) {}, onError: (_) => once = null);
+      },
+      () => once = null,
+    ));
     return 'http://127.0.0.1:$port/$_token/later/$id/stream.$ext';
   }
 
-  // The upstream URL lives in the path (no query) so FFmpeg's segment-extension check sees `.ts`/`.m3u8`.
+  /// Drops any cached resolution for a [deferred] URL so the next open resolves a fresh link (e.g. an IP-locked
+  /// debrid URL or P2P stream after a Wi-Fi AP / network switch).
+  static void invalidateDeferred(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.host != '127.0.0.1') return;
+    if (uri.pathSegments case [final token, 'later', final id, _]
+        when token == _token) {
+      if (int.tryParse(id) case final n?) _deferred[n]?.$2();
+    }
+  }
+
+  /// Retries transient network errors (e.g. half-open sockets during a Wi-Fi AP roam) with short backoff,
+  /// dropping stale pooled HTTP/2 connections before each retry.
+  static Future<T> _retryTransient<T>(Future<T> Function() run) async {
+    const delays = [
+      Duration(milliseconds: 300),
+      Duration(milliseconds: 900),
+      Duration(milliseconds: 1800),
+    ];
+    for (var attempt = 0; ; attempt++) {
+      try {
+        return await run();
+      } catch (e) {
+        final transient =
+            e is SocketException ||
+            e is HandshakeException ||
+            e is http.ClientException ||
+            e is TimeoutException ||
+            (e is HttpException && e.message == 'Timed out');
+        if (!transient || attempt >= delays.length) rethrow;
+        dropIdleConnections();
+        await Future<void>.delayed(delays[attempt]);
+      }
+    }
+  }
   static String _local(int port, int id, String upstream, String ext) =>
       'http://127.0.0.1:$port/$_token/$id/${base64Url.encode(utf8.encode(upstream)).replaceAll('=', '')}.$ext';
 
@@ -276,7 +315,7 @@ class HlsProxy {
       }
       if (path case ['later', final id, _]) {
         return await response.redirect(
-          Uri.parse(await _deferred[int.parse(id)]!()),
+          Uri.parse(await _deferred[int.parse(id)]!.$1()),
         );
       }
       if (path case ['key', final id]) {
@@ -295,7 +334,9 @@ class HlsProxy {
             route.takeMaster('$upstream') ??
             _takePrimedMaster('$upstream') ??
             await route.takePrefetchedPlaylist('$upstream') ??
-            await fetchBytes('$upstream', headers: headers);
+            await _retryTransient<Uint8List>(
+              () => fetchBytes('$upstream', headers: headers),
+            );
         response.headers.contentType = ContentType(
           'application',
           'vnd.apple.mpegurl',
@@ -338,7 +379,9 @@ class HlsProxy {
         // Passed on as it arrives: players give up on a large segment that takes seconds to start.
         final body =
             route.takePrefetchedSegment('$upstream') ??
-            await streamBytes('$upstream', headers: headers);
+            await _retryTransient<Stream<List<int>>>(
+              () => streamBytes('$upstream', headers: headers),
+            );
         await response.addStream(
           file.endsWith('.ts') ? stripStart(body) : body,
         );

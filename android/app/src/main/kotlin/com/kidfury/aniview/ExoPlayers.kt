@@ -28,6 +28,7 @@ import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
@@ -218,6 +219,8 @@ class ExoPlayers(private val context: Context, engine: FlutterEngine) {
         ) {
             val http = DefaultHttpDataSource.Factory()
                 .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(10_000)
+                .setReadTimeoutMs(12_000)
                 .setDefaultRequestProperties(headers)
                 .apply { headers["User-Agent"]?.let(::setUserAgent) }
             val uri = if (url.startsWith("/")) Uri.fromFile(File(url)) else Uri.parse(url)
@@ -235,6 +238,8 @@ class ExoPlayers(private val context: Context, engine: FlutterEngine) {
                 )
                 .build()
             val sources = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, http))
+                // More retries with backoff so brief Wi-Fi AP roams recover without stopping playback.
+                .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(5))
             val video = sources.createMediaSource(item)
             // Audio that comes as files of its own plays alongside the picture, one at a time (see [audio]).
             audioLabels = audios.map { it["label"] }

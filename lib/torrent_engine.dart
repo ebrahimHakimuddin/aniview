@@ -687,6 +687,7 @@ class _PeerConn {
   final _have = <int>{};
   final inFlight = <_BlockKey>{};
   final _rx = BytesBuilder(copy: false);
+  DateTime lastActivity = DateTime.now();
 
   bool get isClosed => _closed;
 
@@ -760,6 +761,7 @@ class _PeerConn {
 
   void sendRequest(_BlockKey block) {
     if (_closed || peerChoking) return;
+    if (inFlight.isEmpty) lastActivity = DateTime.now();
     inFlight.add(block);
     final payload = ByteData(12)
       ..setUint32(0, block.piece)
@@ -801,6 +803,7 @@ class _PeerConn {
 
   void _onData(Uint8List chunk) {
     if (_closed) return;
+    lastActivity = DateTime.now();
     _rx.add(chunk);
     final data = _rx.takeBytes();
     var offset = 0;
@@ -1009,6 +1012,8 @@ class _TorrentSwarm {
     _store = await _storeFile!.open(mode: FileMode.write);
   }
 
+  int _emptyTicks = 0;
+
   void _announceTrackers() {
     for (final tracker in trackers) {
       Future<List<PeerEndpoint>> req;
@@ -1042,6 +1047,29 @@ class _TorrentSwarm {
 
     _maintenance = Timer.periodic(const Duration(seconds: 2), (_) {
       if (_disposed) return;
+      final now = DateTime.now();
+      // Evict half-open/zombie peers (e.g. after a Wi-Fi AP roam) that stopped responding to in-flight requests.
+      for (final peer in _peers.toList()) {
+        if (peer.inFlight.isNotEmpty &&
+            now.difference(peer.lastActivity) > const Duration(seconds: 8)) {
+          peer.close();
+        }
+      }
+      // After a Wi-Fi AP roam drops every peer socket, clear tried peers and re-announce so the swarm recovers.
+      if (_peers.isEmpty) {
+        _emptyTicks++;
+        if (_emptyTicks % 3 == 0) {
+          _triedPeers.clear();
+          _announceTrackers();
+          discoverDhtPeers(
+            infoHash,
+            onPeer: addPeer,
+            isCancelled: () => _disposed || _peers.length >= _maxPeers,
+          ).ignore();
+        }
+      } else {
+        _emptyTicks = 0;
+      }
       _fillPeerSlots();
       for (final peer in _peers.toList()) {
         if (!peer.peerChoking) scheduleRequests(peer);

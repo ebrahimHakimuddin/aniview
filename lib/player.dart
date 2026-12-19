@@ -277,7 +277,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// Where a drag or held key is scrubbing to; only the timelines listen, so scrubbing doesn't rebuild the player.
   final _seekTarget = ValueNotifier<Duration?>(null);
   Duration? _startAt; // where the current server was asked to start
-  Timer? _hideTimer, _hintTimer, _progressTimer;
+  Timer? _hideTimer, _hintTimer, _progressTimer, _stallTimer;
+  int _stallRecoveries = 0;
+  Duration? _stallReloadAt;
+  Duration _lastProgressPos = Duration.zero;
   late final List<StreamSubscription> _subs;
   final _playFocus = FocusNode();
   // Out of traversal: it spans the screen, so the D-pad would otherwise land on it between buttons.
@@ -363,8 +366,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
         _refresh();
         _publish();
         _updatePip();
+        _armStallWatchdog();
       }),
-      player.stream.buffering.listen((_) => _refresh()),
+      player.stream.buffering.listen((_) {
+        _refresh();
+        _armStallWatchdog();
+      }),
       player.stream.tracks.listen((_) {
         _refresh();
         _updatePip(); // the picture's shape is known by now
@@ -390,7 +397,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
         }
       }),
       player.stream.completed.listen((done) {
-        if (done && session.advancesOnFinish && !_guest) {
+        if (!done) return;
+        // Unexpected EOF well before the end of a remote stream (e.g. Wi-Fi AP roam dropped the socket):
+        // reconnect at the current spot instead of stopping or skipping to the next episode.
+        final pos = player.state.position;
+        final dur = player.state.duration;
+        if (!session.fromDownload &&
+            current != null &&
+            dur > const Duration(seconds: 30) &&
+            pos > Duration.zero &&
+            pos < dur - const Duration(seconds: 15) &&
+            _stallRecoveries < 3) {
+          _recoverStall(pos, 'Connection lost · reconnecting');
+          return;
+        }
+        if (session.advancesOnFinish && !_guest) {
           _load(session.nextIndex);
         }
       }),
@@ -714,6 +735,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _hintTimer?.cancel();
     _progressTimer?.cancel();
     _timelineTimer?.cancel();
+    _stallTimer?.cancel();
     _seekHover.dispose();
     Pip.shown.removeListener(_pipChanged);
     Pip.onToggle = Pip.onClosed = null;
@@ -755,6 +777,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
       );
     }
     _saveHistory(); // where the outgoing episode stopped, before index moves on
+    _stallTimer?.cancel();
+    _stallRecoveries = 0;
+    _stallReloadAt = null;
     setState(() {
       session.start(i);
       error = null;
@@ -1126,7 +1151,53 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
+  void _armStallWatchdog() {
+    _stallTimer?.cancel();
+    if (!mounted ||
+        error != null ||
+        current == null ||
+        session.fromDownload ||
+        !player.state.buffering ||
+        !player.state.playing ||
+        player.state.duration <= Duration.zero ||
+        _stallRecoveries >= 3) {
+      return;
+    }
+    final stuckAt = player.state.position;
+    _stallTimer = Timer(const Duration(seconds: 15), () {
+      if (!mounted ||
+          error != null ||
+          current == null ||
+          !player.state.buffering ||
+          !player.state.playing ||
+          player.state.position != stuckAt) {
+        return;
+      }
+      _recoverStall(stuckAt, 'Connection stalled · reconnecting');
+    });
+  }
+
+  void _recoverStall(Duration at, String message) {
+    _stallTimer?.cancel();
+    _stallRecoveries++;
+    _stallReloadAt = at;
+    dropIdleConnections();
+    if (current case final s?) HlsProxy.invalidateDeferred(s.url);
+    _saveHistory();
+    _hint(message, icon: Icons.refresh_rounded);
+    _play(current!, at: at);
+  }
+
   void _onPosition(Duration position) {
+    if (position != _lastProgressPos) {
+      _lastProgressPos = position;
+      _stallTimer?.cancel();
+      if (_stallReloadAt case final at?
+          when position >= at + const Duration(seconds: 10)) {
+        _stallRecoveries = 0;
+        _stallReloadAt = null;
+      }
+    }
     session.progressed(position);
     _checkWatched(position, player.state.duration);
     _maybePrefetchNext(position, player.state.duration);

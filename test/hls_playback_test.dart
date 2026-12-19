@@ -169,4 +169,29 @@ void main() {
       [0x47, 0x40, 0x00, 0x10],
     );
   });
+
+  test('HlsProxy retries transient connection drops during a Wi-Fi roam', () async {
+    var attempts = 0;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((request) async {
+      attempts++;
+      if (attempts == 1) {
+        // Simulate a dropped connection mid-roam before headers are sent.
+        await request.response
+            .detachSocket(writeHeaders: false)
+            .then((s) => s.destroy());
+        return;
+      }
+      request.response.add([0x47, 1, 2, 3]);
+      await request.response.close();
+    });
+    final proxyUrl = await HlsProxy.url(
+      'http://127.0.0.1:${server.port}/seg0.ts',
+      {},
+      ext: 'ts',
+    );
+    expect(await fetchBytes(proxyUrl), [0x47, 1, 2, 3]);
+    expect(attempts, 2);
+  });
 }
