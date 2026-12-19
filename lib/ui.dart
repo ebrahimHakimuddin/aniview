@@ -22,10 +22,11 @@ import 'tv.dart';
 // ponytail: switching the navigation mode in Android's settings shows here on the next launch
 bool buttonNavigation = false;
 
-/// How pages move on Android. [PredictiveBackFullscreenPageTransitionsBuilder] animates the system's way for a back
-/// *gesture*, and falls back to [ZoomPageTransitionsBuilder] (which snapshots a page into one image) for button
-/// presses instead of fading both whole pages live on every frame. Phones with navigation buttons and TVs use zoom
-/// directly.
+/// How pages move on Android. [PredictiveBackPageTransitionsBuilder] animates the system's way for a back *gesture*
+/// (and fades forward for button presses) without the three nested opacity saveLayers of
+/// [PredictiveBackFullscreenPageTransitionsBuilder] or the frame-0 snapshot hitch of [ZoomPageTransitionsBuilder].
+/// Phones with navigation buttons and TVs use zoom without snapshotting. Each route is wrapped in a [RepaintBoundary]
+/// so transitions composite cached layers instead of re-painting both pages on every frame.
 PageTransitionsTheme get pageTransitions => PageTransitionsTheme(
   builders: {
     // Desktop pages fade rather than zoom, which is a phone's idiom.
@@ -35,11 +36,44 @@ PageTransitionsTheme get pageTransitions => PageTransitionsTheme(
       TargetPlatform.macOS,
     ])
       platform: const DeskPageTransitions(),
-    TargetPlatform.android: buttonNavigation || isTv
-        ? const ZoomPageTransitionsBuilder()
-        : const PredictiveBackFullscreenPageTransitionsBuilder(),
+    TargetPlatform.android: _BoundedPageTransitions(
+      buttonNavigation || isTv
+          ? const ZoomPageTransitionsBuilder(allowSnapshotting: false)
+          : const PredictiveBackPageTransitionsBuilder(),
+    ),
   },
 );
+
+class _BoundedPageTransitions extends PageTransitionsBuilder {
+  const _BoundedPageTransitions(this.inner);
+
+  final PageTransitionsBuilder inner;
+
+  @override
+  Duration get transitionDuration => inner.transitionDuration;
+
+  @override
+  Duration get reverseTransitionDuration => inner.reverseTransitionDuration;
+
+  @override
+  DelegatedTransitionBuilder? get delegatedTransition =>
+      inner.delegatedTransition;
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) => inner.buildTransitions(
+    route,
+    context,
+    animation,
+    secondaryAnimation,
+    RepaintBoundary(child: child),
+  );
+}
 
 /// The cyan of the play triangle in the app icon.
 const seed = Color(0xFF01C4FA);

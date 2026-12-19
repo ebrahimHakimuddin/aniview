@@ -2520,49 +2520,53 @@ class _EpisodesSkeleton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (isTv) {
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(tvMargin, 8, 0, 24),
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          physics: const NeverScrollableScrollPhysics(),
-          child: Row(
-            children: [
-              for (var i = 0; i < 4; i++)
-                Padding(
-                  padding: EdgeInsets.only(right: gutter),
-                  child: const Skeleton(
-                    width: _EpisodeRow.width,
-                    height: _EpisodeRow.width * 9 / 16,
+      return RepaintBoundary(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(tvMargin, 8, 0, 24),
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            physics: const NeverScrollableScrollPhysics(),
+            child: Row(
+              children: [
+                for (var i = 0; i < 4; i++)
+                  Padding(
+                    padding: EdgeInsets.only(right: gutter),
+                    child: const Skeleton(
+                      width: _EpisodeRow.width,
+                      height: _EpisodeRow.width * 9 / 16,
+                    ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
       );
     }
-    return Column(
-      children: [
-        for (var i = 0; i < 5; i++)
-          Padding(
-            padding: EdgeInsets.symmetric(horizontal: side, vertical: 8),
-            child: const Row(
-              children: [
-                Skeleton(width: 128, height: 72),
-                SizedBox(width: 16),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Skeleton(height: 14, width: 110, radius: radiusSmall),
-                      SizedBox(height: 8),
-                      Skeleton(height: 12, radius: radiusSmall),
-                    ],
+    return RepaintBoundary(
+      child: Column(
+        children: [
+          for (var i = 0; i < 5; i++)
+            Padding(
+              padding: EdgeInsets.symmetric(horizontal: side, vertical: 8),
+              child: const Row(
+                children: [
+                  Skeleton(width: 128, height: 72),
+                  SizedBox(width: 16),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Skeleton(height: 14, width: 110, radius: radiusSmall),
+                        SizedBox(height: 8),
+                        Skeleton(height: 12, radius: radiusSmall),
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-      ],
+        ],
+      ),
     );
   }
 }
