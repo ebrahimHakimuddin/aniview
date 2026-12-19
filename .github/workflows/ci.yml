@@ -328,11 +328,12 @@ jobs:
           import re
           from pathlib import Path
           text = Path('lib/changelog.dart').read_text()
-          entries = re.findall(r"title: '((?:[^'\\]|\\.)*)',\s+body: '((?:[^'\\]|\\.)*)'", text)
-          if not entries:
+          string = r"'((?:[^'\\]|\\.)*)'"
+          items = re.findall(rf"heading: {string}|title: {string},\s+body: {string}", text)
+          if not any(t for _, t, _ in items):
               raise SystemExit('No changelog entries found')
           unescape = lambda s: s.replace(r"\'", "'").replace(r'\"', '"')
-          Path('notes.md').write_text('\n\n'.join(f'**{unescape(t)}**\n{unescape(b)}' for t, b in entries) + '\n')
+          Path('notes.md').write_text('\n\n'.join(f'### {unescape(h)}' if h else f'**{unescape(t)}**\n{unescape(b)}' for h, t, b in items) + '\n')
           PY
             gh release create "$tag" --draft --target "$EXPECTED_SHA" --title "AniView $version" --notes-file notes.md
           fi
