@@ -18,82 +18,32 @@ typedef ChangelogGroup = ({String heading, List<ChangelogEntry> entries});
 // CI's draft-release job reads the headings, titles and bodies from this file: keep each a single-quoted string.
 const changelogGroups = <ChangelogGroup>[
   (
-    heading: 'Streaming',
+    heading: 'Torrents',
     entries: [
-      (
-        icon: Icons.share_rounded,
-        title: 'Peer-to-peer torrents everywhere',
-        body: 'A built-in BitTorrent engine streams torrents peer to peer on every platform, starting from Nyaa’s .torrent file where there is one. It runs on its own, so the video never waits on it, and closing the player stops the stream and frees its files.',
-      ),
       (
         icon: Icons.hub_rounded,
-        title: 'More debrid services',
-        body: 'Torrents also play through Premiumize, AllDebrid and Debrid-Link, and ride out a busy service.',
-      ),
-      (
-        icon: Icons.speed_rounded,
-        title: 'Faster starts',
-        body: 'Episodes start sooner: playlists and the first segment load ahead, and the next episode’s streams are found before it’s due. Nyaa and debrid services are asked at once, so torrents are found faster too.',
-      ),
-      (
-        icon: Icons.wifi_rounded,
-        title: 'Rides out Wi-Fi changes',
-        body: 'Playback picks up again after a Wi-Fi roam or a stall, on every kind of stream.',
+        title: 'Peer-to-peer torrents & more debrid services',
+        body: 'A built-in BitTorrent engine streams torrents peer to peer on every platform in its own isolate and frees its files when the player closes. Premiumize, AllDebrid and Debrid-Link also join TorBox and Real-Debrid.',
       ),
     ],
   ),
   (
-    heading: 'Downloads',
-    entries: [
-      (
-        icon: Icons.folder_open_rounded,
-        title: 'Your downloads play first',
-        body: 'A downloaded episode plays from its download even when you’re online. Videos you already have work too: put them in the download folder on desktop, or choose one from an episode’s menu.',
-      ),
-      (
-        icon: Icons.cloud_rounded,
-        title: 'Always stream when online',
-        body: 'Rather stream? Turn on Always stream when online in Settings, and downloads wait for when you’re offline.',
-      ),
-      (
-        icon: Icons.download_rounded,
-        title: 'MP4 downloads on iOS',
-        body: 'Episodes are saved as MP4 on iOS, and anywhere without ffmpeg, joined by a built-in remuxer.',
-      ),
-    ],
-  ),
-  (
-    heading: 'Watching',
+    heading: 'Watching & around the app',
     entries: [
       (
         icon: Icons.picture_in_picture_alt_rounded,
         title: 'Picture in picture',
-        body: 'Keep watching in a small window, on Android and desktop. Turn it on in Settings → Playback.',
-      ),
-      (
-        icon: Icons.subtitles_rounded,
-        title: 'Subtitles that load',
-        body: 'A subtitle file picked in the player loads even when the stream never listed it, one broken track no longer stops the rest, and bad text encoding no longer breaks them.',
-      ),
-    ],
-  ),
-  (
-    heading: 'Around the app',
-    entries: [
-      (
-        icon: Icons.bolt_rounded,
-        title: 'Behind this season',
-        body: 'A new Home row for airing shows you haven’t caught up on: switch it on in Settings’ home sections.',
+        body: 'Keep watching in a small window on Android and desktop. Turn it on in Settings → Playback.',
       ),
       (
         icon: Icons.forum_rounded,
-        title: 'Discussions and AniList',
-        body: 'Start an episode’s discussion when nobody has yet, and open any show’s AniList page from its own.',
+        title: 'Discussions & AniList',
+        body: 'Start an episode’s discussion from the app when nobody has yet, and open any show’s AniList page from its own.',
       ),
       (
         icon: Icons.unfold_more_rounded,
         title: 'Foldables',
-        body: 'Open or close the fold and the page stays where it was, laid out for the new screen. On an iPhone Duo the menu sits under the clock.',
+        body: 'Open or close the fold and the page stays where it was, laid out for the new screen. On an iPhone Duo the navigation sits under the clock.',
       ),
     ],
   ),
@@ -101,14 +51,9 @@ const changelogGroups = <ChangelogGroup>[
     heading: 'Performance, fixes & enhancements',
     entries: [
       (
-        icon: Icons.arrow_back_rounded,
-        title: 'Smoother going back',
-        body: 'Going back on Android no longer stutters.',
-      ),
-      (
-        icon: Icons.build_rounded,
-        title: 'And more',
-        body: 'The stream quality setting now applies across torrents, multi-resolution servers and mpv tracks. Shows know their list status when reopened, See all scrolls on TV, and reloading the downloads waits for a save under way. On Windows, fullscreen covers the whole screen and the video no longer flashes black. The app is also faster throughout.',
+        icon: Icons.speed_rounded,
+        title: 'Faster, steadier & fixed',
+        body: 'Faster episode starts and torrent lookups, Wi-Fi roam and stall recovery, stream quality applied across torrents, multi-resolution servers and mpv tracks, subtitle loading and UTF-8 fixes, smoother Android back navigation, See all scrolling on TV, and Windows fullscreen and black-flash fixes.',
       ),
     ],
   ),
