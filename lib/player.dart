@@ -204,7 +204,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   void _maybePrefetchNext(Duration position, Duration duration) {
-    if (!session.hasNext ||
+    if (_guest ||
+        !session.hasNext ||
         duration <= Duration.zero ||
         (_source == null && _siteName == null)) {
       return;
@@ -1950,19 +1951,23 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       ),
                     ),
                     if (!isTv)
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.end,
-                        children: [
-                          TextButton(
-                            onPressed: () =>
-                                setState(() => session.upNextDismissed = true),
-                            child: const Text('Cancel'),
-                          ),
-                          TextButton(
-                            onPressed: () => _load(session.nextIndex),
-                            child: const Text('Play now'),
-                          ),
-                        ],
+                      SizedBox(
+                        width: double.infinity,
+                        child: Wrap(
+                          alignment: WrapAlignment.end,
+                          children: [
+                            TextButton(
+                              onPressed: () => setState(
+                                () => session.upNextDismissed = true,
+                              ),
+                              child: const Text('Cancel'),
+                            ),
+                            TextButton(
+                              onPressed: () => _load(session.nextIndex),
+                              child: const Text('Play now'),
+                            ),
+                          ],
+                        ),
                       ),
                   ],
                 ),

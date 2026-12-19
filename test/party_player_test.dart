@@ -320,6 +320,9 @@ void main() {
       expect(room.guestBackend.calls, isEmpty);
 
       // The guest's episode ending doesn't move it on; the host's does, and the guest follows.
+      room.hostPlayer.seek(const Duration(milliseconds: Backend.duration - 5000));
+      await room.steps(4);
+      room.guestBackend.calls.clear();
       room.guestBackend.emit({'completed': true});
       await room.steps(2);
       expect(room.guestSite.requested, [1]);
@@ -328,9 +331,10 @@ void main() {
       await room.steps(8);
       expect(room.hostSite.requested, [1, 2]);
       expect(room.guestSite.requested, [1, 2]);
-      expect(room.guestBackend.calls.where((c) => c.startsWith('open ')), [
-        'open https://guest.test/2.mp4 0',
-      ]);
+      expect(
+        room.guestBackend.calls.where((c) => c.startsWith('open ')).toList(),
+        ['open https://guest.test/2.mp4 0'],
+      );
       expect(room.guestSent.where((t) => t == 'ctl'), hasLength(1));
 
       await room.close();
