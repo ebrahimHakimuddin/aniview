@@ -7,7 +7,7 @@ import 'states.dart';
 import 'tv.dart';
 import 'ui.dart';
 
-const changelogVersion = '2.8.0';
+const changelogVersion = '2.8.1';
 
 /// One change worth telling the person about: a short [title] and a sentence of [body].
 typedef ChangelogEntry = ({IconData icon, String title, String body});
@@ -18,42 +18,32 @@ typedef ChangelogGroup = ({String heading, List<ChangelogEntry> entries});
 // CI's draft-release job reads the headings, titles and bodies from this file: keep each a single-quoted string.
 const changelogGroups = <ChangelogGroup>[
   (
-    heading: 'Torrents',
+    heading: 'Fixes in 2.8.1',
+    entries: [
+      (
+        icon: Icons.play_circle_outline_rounded,
+        title: 'Windows playback',
+        body: 'Fixed HLS playback stalling or failing to seek on Windows when mpv re-fetched completed chunked playlists and segments in a reconnect loop.',
+      ),
+      (
+        icon: Icons.security_rounded,
+        title: 'Linux AppImage crash',
+        body: 'Fixed a crash when loading Cloudflare-protected sites in the Linux AppImage by placing WPE WebKit’s sandboxed helpers under a writable path so bubblewrap and dbus-proxy start cleanly.',
+      ),
+    ],
+  ),
+  (
+    heading: 'Also in 2.8',
     entries: [
       (
         icon: Icons.hub_rounded,
         title: 'Peer-to-peer torrents & more debrid services',
         body: 'A built-in BitTorrent engine streams torrents peer to peer on every platform in its own isolate and frees its files when the player closes. Premiumize, AllDebrid and Debrid-Link also join TorBox and Real-Debrid.',
       ),
-    ],
-  ),
-  (
-    heading: 'Watching & around the app',
-    entries: [
-      (
-        icon: Icons.picture_in_picture_alt_rounded,
-        title: 'Picture in picture',
-        body: 'Keep watching in a small window on Android and desktop. Turn it on in Settings → Playback.',
-      ),
-      (
-        icon: Icons.forum_rounded,
-        title: 'Discussions & AniList',
-        body: 'Start an episode’s discussion from the app when nobody has yet, and open any show’s AniList page from its own.',
-      ),
-      (
-        icon: Icons.unfold_more_rounded,
-        title: 'Foldables',
-        body: 'Open or close the fold and the page stays where it was, laid out for the new screen. On an iPhone Duo the navigation sits under the clock.',
-      ),
-    ],
-  ),
-  (
-    heading: 'Performance, fixes & enhancements',
-    entries: [
       (
         icon: Icons.speed_rounded,
         title: 'Faster, steadier & fixed',
-        body: 'Faster episode starts and torrent lookups, Wi-Fi roam and stall recovery, stream quality applied across torrents, multi-resolution servers and mpv tracks, subtitle loading and UTF-8 fixes, smoother Android back navigation, See all scrolling on TV, and Windows fullscreen and black-flash fixes.',
+        body: 'Faster episode starts and torrent lookups, Wi-Fi roam and stall recovery, picture in picture on Android and desktop, discussions and AniList links, foldable layout support, and stream quality and subtitle fixes.',
       ),
     ],
   ),
