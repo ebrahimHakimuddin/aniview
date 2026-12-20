@@ -355,7 +355,7 @@ class HlsProxy {
           }
           _prefetchFirstSegment(route, upstream, selected);
         }
-        response.write(
+        final rewritten = utf8.encode(
           rewritePlaylist(
             selected,
             upstream,
@@ -367,6 +367,8 @@ class HlsProxy {
                 : 'http://127.0.0.1:${request.requestedUri.port}/$_token/key/$id',
           ),
         );
+        response.contentLength = rewritten.length;
+        response.add(rewritten);
       } else if (file.endsWith('.vtt')) {
         final body = await fetchBytes('$upstream', headers: headers);
         response.headers.contentType = ContentType(
@@ -374,7 +376,11 @@ class HlsProxy {
           'vtt',
           charset: 'utf-8',
         );
-        response.write(normalizeWebVtt(utf8.decode(body, allowMalformed: true)));
+        final normalized = utf8.encode(
+          normalizeWebVtt(utf8.decode(body, allowMalformed: true)),
+        );
+        response.contentLength = normalized.length;
+        response.add(normalized);
       } else {
         // Passed on as it arrives: players give up on a large segment that takes seconds to start.
         final body =

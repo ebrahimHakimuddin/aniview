@@ -194,4 +194,34 @@ void main() {
     expect(await fetchBytes(proxyUrl), [0x47, 1, 2, 3]);
     expect(attempts, 2);
   });
+
+  test('HlsProxy sends explicit Content-Length for playlists and subtitles', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((request) async {
+      if (request.uri.path == '/index.m3u8') {
+        request.response.write(
+          '#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n',
+        );
+      } else if (request.uri.path == '/en.vtt') {
+        request.response.write('WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHello\n');
+      }
+      await request.response.close();
+    });
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+    for (final (path, ext) in [('/index.m3u8', 'm3u8'), ('/en.vtt', 'vtt')]) {
+      final proxyUrl = await HlsProxy.url(
+        'http://127.0.0.1:${server.port}$path',
+        {},
+        ext: ext,
+      );
+      final req = await client.getUrl(Uri.parse(proxyUrl));
+      final res = await req.close();
+      final bytes = await res.fold<List<int>>([], (a, b) => a..addAll(b));
+      expect(res.statusCode, HttpStatus.ok);
+      expect(res.headers.contentLength, bytes.length);
+      expect(res.headers.chunkedTransferEncoding, isFalse);
+    }
+  });
 }

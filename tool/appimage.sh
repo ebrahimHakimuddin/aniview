@@ -46,13 +46,17 @@ for needed in $("$patchelf" --print-needed "$mpv" | grep '^/' || true); do
   extra+=(--library "$needed")
 done
 # WebKit runs pages in programs of its own and looks for them where the system keeps them, which only a machine with
-# WPE WebKit installed has: bundle them, and (below) point the bundled library at the bundled copies.
+# WPE WebKit installed has: bundle them, and (below) point the bundled library at the bundled copies. Keep them under
+# opt/ rather than usr/lib/: WebKit's bubblewrap sandbox mounts the host's /usr/lib read-only first and then tries to
+# --ro-bind-try the helper directory into place, which fails with EROFS under usr/lib/ and aborts dbus-proxy (SIGTRAP).
+# Hardlinking usr/lib/*.so* into opt/wpe-webkit-2.0/lib lets the sandboxed helpers load the bundled libraries too
+# (squashfs deduplicates the hardlinks).
 wpe=$(ldconfig -p | awk '/libWPEWebKit-2\.0\.so\.1 .*x86-64/{print $NF}' | head -1)
 test -n "$wpe"
 helpers=$(strings -a "$wpe" | awk '/^\/usr\/lib.*\/wpe-webkit-2\.0$/ && !seen++')
 test -d "$helpers"
-mkdir -p "$app/usr/lib/wpe-webkit-2.0"
-cp -r "$helpers"/WPE*Process "$helpers/injected-bundle" "$app/usr/lib/wpe-webkit-2.0/"
+mkdir -p "$app/opt/wpe-webkit-2.0/lib"
+cp -r "$helpers"/WPE*Process "$helpers/injected-bundle" "$app/opt/wpe-webkit-2.0/"
 # The library can only be given a path of the same length, so a relative one: AppRun starts the app from the AppDir.
 cat > build/AppRun <<'R'
 #!/bin/sh
@@ -63,16 +67,18 @@ chmod +x build/AppRun
 "$deploy/squashfs-root/AppRun" --appdir "$app" --custom-apprun build/AppRun \
   --desktop-file "$app/usr/share/applications/aniview.desktop" --icon-file build/aniview.png \
   --executable "$app/usr/bin/aniview" --library "$mpv" "${extra[@]}" --library "$wpe" \
-  --deploy-deps-only "$app/usr/lib/wpe-webkit-2.0" \
+  --deploy-deps-only "$app/opt/wpe-webkit-2.0" \
   --exclude-library "libva*" --exclude-library "libvdpau*" --exclude-library "libvulkan*" --exclude-library "libdrm*" \
   --exclude-library "libwayland-*" --exclude-library "libpulse*"
-for helper in "$app"/usr/lib/wpe-webkit-2.0/WPE*Process; do "$patchelf" --set-rpath '$ORIGIN/..' "$helper"; done
-for bundle in "$app"/usr/lib/wpe-webkit-2.0/injected-bundle/*.so; do
-  "$patchelf" --set-rpath '$ORIGIN/../..' "$bundle"
+for helper in "$app"/opt/wpe-webkit-2.0/WPE*Process; do "$patchelf" --set-rpath '$ORIGIN/lib' "$helper"; done
+for bundle in "$app"/opt/wpe-webkit-2.0/injected-bundle/*.so; do
+  "$patchelf" --set-rpath '$ORIGIN/../lib' "$bundle"
 done
-# "usr////lib/wpe-webkit-2.0": as long as the system path, with slashes making up the difference.
-relative="usr$(printf '/%.0s' $(seq $((${#helpers} - 21))))lib/wpe-webkit-2.0"
+# "opt////wpe-webkit-2.0": as long as the system path, with slashes making up the difference.
+relative="opt$(printf '/%.0s' $(seq $((${#helpers} - 17))))wpe-webkit-2.0"
+test "${#relative}" -eq "${#helpers}"
 FROM="$helpers" TO="$relative" perl -0pi -e 's/\Q$ENV{FROM}\E/$ENV{TO}/g' "$app/usr/lib/$(basename "$wpe")"
+cp -al "$app/usr/lib"/*.so* "$app/opt/wpe-webkit-2.0/lib/"
 # Flutter's plugins keep the build's own directory as their runpath, so they find their libraries on the system
 # before the AppImage's: the video plugin would load the host's libmpv beside the bundled one, and two libmpvs in one
 # process seek wrong or crash. Point them at the bundle and the bundled libraries instead.

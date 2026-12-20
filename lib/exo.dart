@@ -355,8 +355,10 @@ class _MediaKitBackend extends PlayerBackend {
         'cache-secs': '120',
         'demuxer-readahead-secs': '120',
         'network-timeout': '10',
+        // Omit reconnect_streamed=1: older FFmpeg (Windows libmpv) treats normal EOF on chunked HLS responses from
+        // HlsProxy as a dropped stream and re-fetches every playlist and segment in a backoff loop, stalling playback.
         'stream-lavf-o':
-            'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5',
+            'reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=5',
       }.entries) {
         await native.setProperty(key, value);
       }
@@ -555,7 +557,7 @@ class _AndroidMpv {
     'demuxer-max-back-bytes': '${25 << 20}',
     'network-timeout': '10',
     'stream-lavf-o':
-        'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5',
+        'reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=5',
   };
 
   static const _session = MethodChannel('aniview/mpv');
